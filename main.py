@@ -33,6 +33,7 @@ EMP_AGG_SQL = """
         SUM(CASE WHEN a.code='E' THEN 1 ELSE 0 END) AS early,
         SUM(CASE WHEN a.code='M' THEN 1 ELSE 0 END) AS missing,
         SUM(a.ot_min) AS ot_min_total,
+        SUM(CASE WHEN a.ot_min > 0 THEN 1 ELSE 0 END) AS ot_days,
         AVG(CASE WHEN a.code='L' THEN a.late_min END) AS avg_late_min
     FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
     WHERE a.date >= ?
@@ -55,13 +56,16 @@ def _employee_rows(days: int, dept: str | None = None):
         early = r["early"] or 0
         missing = r["missing"] or 0
         ot_hours = round((r["ot_min_total"] or 0) / 60, 1)
+        ot_days = r["ot_days"] or 0
         late_pct = round(100 * late / scheduled, 1) if scheduled else 0.0
         early_pct = round(100 * early / scheduled, 1) if scheduled else 0.0
         out.append({
             "empNo": r["emp_no"], "name": r["name"], "dept": r["dept"], "grade": r["grade"],
             "scheduled": scheduled, "late": late, "latePct": late_pct,
             "early": early, "earlyPct": early_pct, "missing": missing,
-            "otHours": ot_hours, "avgLateMin": round(r["avg_late_min"] or 0, 1),
+            "otHours": ot_hours, "otDays": ot_days,
+            "otPct": round(100 * ot_days / scheduled, 1) if scheduled else 0.0,
+            "avgLateMin": round(r["avg_late_min"] or 0, 1),
         })
     return out
 
@@ -184,4 +188,135 @@ def employee_detail(emp_no: str, days: int = 365):
         "status": emp["status"],
         "stats": my_stats,
         "days": [dict(d) for d in daily],
+    }
+
+
+WEEKDAY_ORDER = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+
+@app.get("/api/analytics")
+def analytics(days: int = 90, dept: str | None = None):
+    cutoff = _cutoff(days)
+    dept_clause = "AND e.dept = ?" if dept else ""
+    base_params = (cutoff, dept) if dept else (cutoff,)
+
+    with get_conn() as conn:
+        # --- weekly trend: company-wide late/early/OT shape over time ---
+        weekly = conn.execute(f"""
+            SELECT strftime('%Y-%W', a.date) AS wk, MIN(a.date) AS week_start,
+                SUM(CASE WHEN a.code NOT IN ('R','H') THEN 1 ELSE 0 END) AS scheduled,
+                SUM(CASE WHEN a.code='L' THEN 1 ELSE 0 END) AS late,
+                SUM(CASE WHEN a.code='E' THEN 1 ELSE 0 END) AS early,
+                SUM(CASE WHEN a.code='M' THEN 1 ELSE 0 END) AS missing,
+                SUM(a.ot_min) AS ot_min_total
+            FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
+            WHERE a.date >= ? {dept_clause}
+            GROUP BY wk ORDER BY wk
+        """, base_params).fetchall()
+
+        # --- day-of-week pattern: is Monday worse than Thursday? ---
+        dow = conn.execute(f"""
+            SELECT a.day_name AS day,
+                SUM(CASE WHEN a.code NOT IN ('R','H') THEN 1 ELSE 0 END) AS scheduled,
+                SUM(CASE WHEN a.code='L' THEN 1 ELSE 0 END) AS late,
+                SUM(CASE WHEN a.code='E' THEN 1 ELSE 0 END) AS early
+            FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
+            WHERE a.date >= ? {dept_clause} AND a.day_name IS NOT NULL
+            GROUP BY a.day_name
+        """, base_params).fetchall()
+
+        # --- how late are people, when they're late? ---
+        late_dist = conn.execute(f"""
+            SELECT a.late_min FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
+            WHERE a.date >= ? {dept_clause} AND a.code = 'L'
+        """, base_params).fetchall()
+
+        # --- company-wide daily heatmap ---
+        daily = conn.execute(f"""
+            SELECT a.date,
+                SUM(CASE WHEN a.code NOT IN ('R','H') THEN 1 ELSE 0 END) AS scheduled,
+                SUM(CASE WHEN a.code='L' THEN 1 ELSE 0 END) AS late
+            FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
+            WHERE a.date >= ? {dept_clause}
+            GROUP BY a.date ORDER BY a.date
+        """, base_params).fetchall()
+
+    weekly_trend = []
+    for r in weekly:
+        sched = r["scheduled"] or 1
+        weekly_trend.append({
+            "week": r["week_start"],
+            "latePct": round(100 * (r["late"] or 0) / sched, 1),
+            "earlyPct": round(100 * (r["early"] or 0) / sched, 1),
+            "missing": r["missing"] or 0,
+            "otHours": round((r["ot_min_total"] or 0) / 60, 1),
+        })
+
+    dow_map = {r["day"]: r for r in dow}
+    day_of_week = []
+    for day in WEEKDAY_ORDER:
+        r = dow_map.get(day)
+        sched = (r["scheduled"] if r else 0) or 1
+        day_of_week.append({
+            "day": day, "shortDay": day[:3],
+            "latePct": round(100 * ((r["late"] if r else 0) or 0) / sched, 1) if r else 0,
+            "earlyPct": round(100 * ((r["early"] if r else 0) or 0) / sched, 1) if r else 0,
+        })
+
+    buckets = [(0, 15), (15, 30), (30, 60), (60, 120), (120, 10_000)]
+    bucket_labels = ["0-15m", "15-30m", "30-60m", "1-2h", "2h+"]
+    counts = [0] * len(buckets)
+    for r in late_dist:
+        v = r["late_min"] or 0
+        for i, (lo, hi) in enumerate(buckets):
+            if lo <= v < hi:
+                counts[i] += 1
+                break
+    late_distribution = [{"bucket": bucket_labels[i], "count": counts[i]} for i in range(len(buckets))]
+
+    daily_heatmap = []
+    for r in daily:
+        sched = r["scheduled"] or 0
+        daily_heatmap.append({
+            "date": r["date"],
+            "latePct": round(100 * (r["late"] or 0) / sched, 1) if sched else 0,
+            "scheduled": sched,
+        })
+
+    # department radar — top 6 departments by headcount, so the chart stays legible
+    all_emps = _employee_rows(days)
+    dept_group = {}
+    for e in all_emps:
+        d = dept_group.setdefault(e["dept"], {"dept": e["dept"], "employees": 0, "late": 0, "early": 0,
+                                                "missing": 0, "scheduled": 0, "otDays": 0})
+        d["employees"] += 1
+        d["late"] += e["late"]
+        d["early"] += e["early"]
+        d["missing"] += e["missing"]
+        d["scheduled"] += e["scheduled"]
+        d["otDays"] += e["otDays"]
+    dept_radar = []
+    for d in sorted(dept_group.values(), key=lambda x: -x["employees"])[:6]:
+        sched = d["scheduled"] or 1
+        dept_radar.append({
+            "dept": d["dept"],
+            "Late %": round(100 * d["late"] / sched, 1),
+            "Early leave %": round(100 * d["early"] / sched, 1),
+            "Overtime %": round(100 * d["otDays"] / sched, 1),
+            "Anomaly %": round(100 * d["missing"] / sched, 1),
+        })
+
+    eligible = [e for e in all_emps if e["scheduled"] >= 10]
+    most_punctual = sorted(eligible, key=lambda e: (e["latePct"], e["missing"]))[:5]
+    needs_attention = sorted(eligible, key=lambda e: (-e["latePct"], -e["missing"]))[:5]
+
+    return {
+        "windowDays": days,
+        "weeklyTrend": weekly_trend,
+        "dayOfWeek": day_of_week,
+        "lateDistribution": late_distribution,
+        "dailyHeatmap": daily_heatmap,
+        "deptRadar": dept_radar,
+        "mostPunctual": most_punctual,
+        "needsAttention": needs_attention,
     }
