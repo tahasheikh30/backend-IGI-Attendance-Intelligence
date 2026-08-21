@@ -14,7 +14,12 @@ import sqlite3
 import os
 from contextlib import contextmanager
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "attendance.db")
+# DATA_DIR lets a deploy target point the database at a persistent volume
+# instead of the app's own (often ephemeral) filesystem — see README's
+# Deployment section for why this matters on Railway/Render specifically.
+DATA_DIR = os.environ.get("DATA_DIR", os.path.dirname(__file__))
+os.makedirs(DATA_DIR, exist_ok=True)
+DB_PATH = os.path.join(DATA_DIR, "attendance.db")
 RETENTION_DAYS = 365
 
 SCHEMA = """

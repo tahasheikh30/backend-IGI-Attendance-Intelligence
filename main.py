@@ -11,14 +11,28 @@ import reports
 
 app = FastAPI(title="Attendance Intelligence API")
 
+# CORS_ORIGINS is a comma-separated list of allowed frontend origins, e.g.
+# "https://your-app.vercel.app,https://your-app-git-main.vercel.app".
+# Defaults to "*" so local dev and first deploys work with zero config —
+# tighten this to your real Vercel domain(s) once you have them, since a
+# wildcard origin means any website can call this API from a browser.
+_origins_env = os.environ.get("CORS_ORIGINS", "*")
+_origins = ["*"] if _origins_env.strip() == "*" else [o.strip() for o in _origins_env.split(",") if o.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 init_db()
+
+
+@app.get("/api/health")
+def health():
+    """Used by Railway/Render health checks to confirm the app booted."""
+    return {"status": "ok"}
 
 
 @app.post("/api/upload")
