@@ -1,12 +1,13 @@
-import datetime
 import os
 import tempfile
 
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 
-from db import init_db, get_conn, RETENTION_DAYS
+from db import init_db, get_conn
 from ingest import ingest_file
+import analytics_core as ac
+import reports
 
 app = FastAPI(title="Attendance Intelligence API")
 
@@ -18,69 +19,6 @@ app.add_middleware(
 )
 
 init_db()
-
-
-def _cutoff(days: int) -> str:
-    days = min(days, RETENTION_DAYS)
-    return (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
-
-
-EMP_AGG_SQL = """
-    SELECT
-        e.emp_no, e.name, e.dept, e.grade,
-        SUM(CASE WHEN a.code NOT IN ('R','H') THEN 1 ELSE 0 END) AS scheduled,
-        SUM(CASE WHEN a.code='L' THEN 1 ELSE 0 END) AS late,
-        SUM(CASE WHEN a.code='E' THEN 1 ELSE 0 END) AS early,
-        SUM(CASE WHEN a.code='M' THEN 1 ELSE 0 END) AS missing,
-        SUM(a.ot_min) AS ot_min_total,
-        SUM(CASE WHEN a.ot_min > 0 THEN 1 ELSE 0 END) AS ot_days,
-        AVG(CASE WHEN a.code='L' THEN a.late_min END) AS avg_late_min
-    FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
-    WHERE a.date >= ?
-    {dept_filter}
-    GROUP BY e.emp_no
-"""
-
-
-def _employee_rows(days: int, dept: str | None = None):
-    cutoff = _cutoff(days)
-    sql = EMP_AGG_SQL.format(dept_filter="AND e.dept = ?" if dept else "")
-    params = (cutoff, dept) if dept else (cutoff,)
-    with get_conn() as conn:
-        rows = conn.execute(sql, params).fetchall()
-
-    out = []
-    for r in rows:
-        scheduled = r["scheduled"] or 0
-        late = r["late"] or 0
-        early = r["early"] or 0
-        missing = r["missing"] or 0
-        ot_hours = round((r["ot_min_total"] or 0) / 60, 1)
-        ot_days = r["ot_days"] or 0
-        late_pct = round(100 * late / scheduled, 1) if scheduled else 0.0
-        early_pct = round(100 * early / scheduled, 1) if scheduled else 0.0
-        out.append({
-            "empNo": r["emp_no"], "name": r["name"], "dept": r["dept"], "grade": r["grade"],
-            "scheduled": scheduled, "late": late, "latePct": late_pct,
-            "early": early, "earlyPct": early_pct, "missing": missing,
-            "otHours": ot_hours, "otDays": ot_days,
-            "otPct": round(100 * ot_days / scheduled, 1) if scheduled else 0.0,
-            "avgLateMin": round(r["avg_late_min"] or 0, 1),
-        })
-    return out
-
-
-def _score_anomalies(emps):
-    if not emps:
-        return emps
-    avg_late = sum(e["latePct"] for e in emps) / len(emps)
-    for e in emps:
-        score = (e["latePct"] - avg_late) + e["missing"] * 10
-        if e["late"] > 5:
-            score += e["avgLateMin"] / 10
-        e["anomalyScore"] = round(score, 1)
-        e["flagged"] = e["latePct"] >= 50 or e["missing"] >= 4
-    return sorted(emps, key=lambda x: -x["anomalyScore"])
 
 
 @app.post("/api/upload")
@@ -106,7 +44,7 @@ def list_uploads():
 
 @app.get("/api/overview")
 def overview(days: int = 30):
-    emps = _score_anomalies(_employee_rows(days))
+    emps = ac.score_anomalies(ac.employee_rows(days))
     depts = {}
     for e in emps:
         d = depts.setdefault(e["dept"], {"dept": e["dept"], "employees": 0, "late": 0, "early": 0,
@@ -153,7 +91,7 @@ def list_departments():
 
 @app.get("/api/departments/{dept}")
 def department_detail(dept: str, days: int = 30):
-    emps = _score_anomalies(_employee_rows(days, dept))
+    emps = ac.score_anomalies(ac.employee_rows(days, dept))
     if not emps:
         raise HTTPException(404, f"No data for department '{dept}' in this window")
     n = len(emps)
@@ -168,9 +106,22 @@ def department_detail(dept: str, days: int = 30):
     return {"dept": dept, "kpis": kpis, "employees": emps, "windowDays": days}
 
 
+@app.get("/api/departments/{dept}/report")
+def department_report(dept: str, days: int = 30):
+    emps = ac.score_anomalies(ac.employee_rows(days, dept))
+    if not emps:
+        raise HTTPException(404, f"No data for department '{dept}' in this window")
+    pdf_bytes = reports.generate_department_report(dept, days, emps)
+    safe_name = "".join(c if c.isalnum() else "_" for c in dept)
+    return Response(
+        content=pdf_bytes, media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}_attendance_report.pdf"'},
+    )
+
+
 @app.get("/api/employees/{emp_no}")
 def employee_detail(emp_no: str, days: int = 365):
-    cutoff = _cutoff(days)
+    cutoff = ac.cutoff(days)
     with get_conn() as conn:
         emp = conn.execute("SELECT * FROM employees WHERE emp_no = ?", (emp_no,)).fetchone()
         if not emp:
@@ -180,7 +131,7 @@ def employee_detail(emp_no: str, days: int = 365):
             "FROM attendance WHERE emp_no = ? AND date >= ? ORDER BY date", (emp_no, cutoff)
         ).fetchall()
 
-    stats_row = _employee_rows(days, emp["dept"])
+    stats_row = ac.score_anomalies(ac.employee_rows(days, emp["dept"]))
     my_stats = next((e for e in stats_row if e["empNo"] == emp_no), None)
 
     return {
@@ -191,17 +142,38 @@ def employee_detail(emp_no: str, days: int = 365):
     }
 
 
-WEEKDAY_ORDER = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+@app.get("/api/employees/{emp_no}/report")
+def employee_report(emp_no: str, days: int = 365):
+    with get_conn() as conn:
+        emp = conn.execute("SELECT * FROM employees WHERE emp_no = ?", (emp_no,)).fetchone()
+        if not emp:
+            raise HTTPException(404, "Employee not found")
+        cutoff = ac.cutoff(days)
+        daily = conn.execute(
+            "SELECT date, day_name, shift, time_in, time_out, late_min, ot_min, code, remarks "
+            "FROM attendance WHERE emp_no = ? AND date >= ? ORDER BY date", (emp_no, cutoff)
+        ).fetchall()
+
+    stats_row = ac.score_anomalies(ac.employee_rows(days, emp["dept"]))
+    my_stats = next((e for e in stats_row if e["empNo"] == emp_no), None)
+    if not my_stats:
+        raise HTTPException(404, "No attendance data for this employee in this window")
+
+    pdf_bytes = reports.generate_employee_report(dict(emp), my_stats, [dict(d) for d in daily], days)
+    safe_name = "".join(c if c.isalnum() else "_" for c in emp["name"])
+    return Response(
+        content=pdf_bytes, media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}_attendance_report.pdf"'},
+    )
 
 
 @app.get("/api/analytics")
 def analytics(days: int = 90, dept: str | None = None):
-    cutoff = _cutoff(days)
+    cutoff = ac.cutoff(days)
     dept_clause = "AND e.dept = ?" if dept else ""
     base_params = (cutoff, dept) if dept else (cutoff,)
 
     with get_conn() as conn:
-        # --- weekly trend: company-wide late/early/OT shape over time ---
         weekly = conn.execute(f"""
             SELECT strftime('%Y-%W', a.date) AS wk, MIN(a.date) AS week_start,
                 SUM(CASE WHEN a.code NOT IN ('R','H') THEN 1 ELSE 0 END) AS scheduled,
@@ -214,7 +186,6 @@ def analytics(days: int = 90, dept: str | None = None):
             GROUP BY wk ORDER BY wk
         """, base_params).fetchall()
 
-        # --- day-of-week pattern: is Monday worse than Thursday? ---
         dow = conn.execute(f"""
             SELECT a.day_name AS day,
                 SUM(CASE WHEN a.code NOT IN ('R','H') THEN 1 ELSE 0 END) AS scheduled,
@@ -225,13 +196,11 @@ def analytics(days: int = 90, dept: str | None = None):
             GROUP BY a.day_name
         """, base_params).fetchall()
 
-        # --- how late are people, when they're late? ---
         late_dist = conn.execute(f"""
             SELECT a.late_min FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
             WHERE a.date >= ? {dept_clause} AND a.code = 'L'
         """, base_params).fetchall()
 
-        # --- company-wide daily heatmap ---
         daily = conn.execute(f"""
             SELECT a.date,
                 SUM(CASE WHEN a.code NOT IN ('R','H') THEN 1 ELSE 0 END) AS scheduled,
@@ -254,7 +223,7 @@ def analytics(days: int = 90, dept: str | None = None):
 
     dow_map = {r["day"]: r for r in dow}
     day_of_week = []
-    for day in WEEKDAY_ORDER:
+    for day in ac.WEEKDAY_ORDER:
         r = dow_map.get(day)
         sched = (r["scheduled"] if r else 0) or 1
         day_of_week.append({
@@ -283,8 +252,7 @@ def analytics(days: int = 90, dept: str | None = None):
             "scheduled": sched,
         })
 
-    # department radar — top 6 departments by headcount, so the chart stays legible
-    all_emps = _employee_rows(days)
+    all_emps = ac.employee_rows(days)
     dept_group = {}
     for e in all_emps:
         d = dept_group.setdefault(e["dept"], {"dept": e["dept"], "employees": 0, "late": 0, "early": 0,

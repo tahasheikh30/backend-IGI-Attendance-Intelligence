@@ -1,0 +1,264 @@
+"""
+Builds downloadable PDF reports with ReportLab (pure Python, no system
+dependencies like wkhtmltopdf/Cairo needed — just `pip install reportlab`).
+
+Two entry points:
+  generate_department_report(dept, days, emps)          -> bytes
+  generate_employee_report(emp, stats, daily_rows, days) -> bytes
+"""
+
+import datetime
+import io
+import os
+
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import mm
+from reportlab.platypus import (
+    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image,
+)
+from reportlab.graphics.shapes import Drawing
+from reportlab.graphics.charts.barcharts import VerticalBarChart
+from reportlab.graphics.charts.linecharts import HorizontalLineChart
+
+ACCENT = colors.HexColor("#1C74B8")
+ACCENT_DARK = colors.HexColor("#12507F")
+DANGER = colors.HexColor("#C0432A")
+WARN = colors.HexColor("#A5680B")
+MUTED = colors.HexColor("#6E7480")
+BORDER = colors.HexColor("#DCE3EC")
+ROW_ALT = colors.HexColor("#F5F7FA")
+
+LOGO_PATH = os.path.join(os.path.dirname(__file__), "..", "frontend", "public", "assets", "igi-logo.png")
+
+styles = getSampleStyleSheet()
+STYLE_TITLE = ParagraphStyle("ReportTitle", parent=styles["Title"], fontSize=18, textColor=ACCENT_DARK, spaceAfter=2)
+STYLE_SUB = ParagraphStyle("ReportSub", parent=styles["Normal"], fontSize=10, textColor=MUTED, spaceAfter=14)
+STYLE_H2 = ParagraphStyle("H2", parent=styles["Heading2"], fontSize=12.5, textColor=ACCENT_DARK, spaceBefore=16, spaceAfter=6)
+STYLE_BODY = ParagraphStyle("Body", parent=styles["Normal"], fontSize=9.5, textColor=colors.HexColor("#22221F"), leading=13)
+STYLE_NOTE = ParagraphStyle("Note", parent=styles["Normal"], fontSize=8, textColor=MUTED, leading=11)
+
+
+def _header_flow(title, subtitle):
+    flow = []
+    if os.path.exists(LOGO_PATH):
+        try:
+            flow.append(Image(LOGO_PATH, width=28 * mm, height=28 * mm))
+        except Exception:
+            pass
+    flow.append(Paragraph(title, STYLE_TITLE))
+    flow.append(Paragraph(subtitle, STYLE_SUB))
+    return flow
+
+
+def _kpi_table(pairs):
+    """pairs: list of (label, value) tuples rendered as a clean 2-col grid."""
+    rows = [[Paragraph(f"<b>{v}</b>", STYLE_BODY), Paragraph(l, STYLE_NOTE)] for l, v in pairs]
+    t = Table(rows, colWidths=[None, None])
+    t.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    return t
+
+
+def _employee_table(emps, limit=None):
+    header = ["Name", "Dept", "Late %", "Early %", "OT hrs", "Missing", "Flagged"]
+    rows = [header]
+    shown = emps[:limit] if limit else emps
+    for e in shown:
+        rows.append([
+            e["name"], e["dept"], f'{e["latePct"]}%', f'{e["earlyPct"]}%',
+            f'{e["otHours"]}h', str(e["missing"]), "Yes" if e.get("flagged") else "",
+        ])
+    t = Table(rows, repeatRows=1, colWidths=[95, 85, 42, 42, 42, 45, 42])
+    style = [
+        ("BACKGROUND", (0, 0), (-1, 0), ACCENT),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTSIZE", (0, 0), (-1, -1), 8),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("GRID", (0, 0), (-1, -1), 0.5, BORDER),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]
+    for i, e in enumerate(shown, start=1):
+        if i % 2 == 0:
+            style.append(("BACKGROUND", (0, i), (-1, i), ROW_ALT))
+        if e.get("flagged"):
+            style.append(("TEXTCOLOR", (2, i), (2, i), DANGER))
+    t.setStyle(TableStyle(style))
+    return t
+
+
+def _bar_chart(labels, values, width=460, height=160, max_val=100, color=ACCENT):
+    d = Drawing(width, height)
+    chart = VerticalBarChart()
+    chart.x, chart.y = 35, 20
+    chart.width, chart.height = width - 55, height - 40
+    chart.data = [values]
+    chart.categoryAxis.categoryNames = labels
+    chart.categoryAxis.labels.fontSize = 6.5
+    chart.categoryAxis.labels.angle = 30
+    chart.categoryAxis.labels.dy = -8
+    chart.valueAxis.valueMin = 0
+    chart.valueAxis.valueMax = max_val
+    chart.valueAxis.labels.fontSize = 7
+    chart.bars[0].fillColor = color
+    chart.barWidth = 6
+    d.add(chart)
+    return d
+
+
+def _line_chart(labels, series, width=460, height=150):
+    """series: list of (name, values, color)"""
+    d = Drawing(width, height)
+    chart = HorizontalLineChart()
+    chart.x, chart.y = 35, 25
+    chart.width, chart.height = width - 55, height - 50
+    chart.data = [s[1] for s in series]
+    chart.categoryAxis.categoryNames = labels
+    chart.categoryAxis.labels.fontSize = 6
+    chart.categoryAxis.labels.angle = 30
+    chart.categoryAxis.labels.dy = -8
+    chart.valueAxis.labels.fontSize = 7
+    max_v = max((max(s[1]) for s in series if s[1]), default=1)
+    chart.valueAxis.valueMin = 0
+    chart.valueAxis.valueMax = max(max_v * 1.2, 1)
+    for i, (name, values, color) in enumerate(series):
+        chart.lines[i].strokeColor = color
+        chart.lines[i].strokeWidth = 1.6
+    d.add(chart)
+    return d
+
+
+def _footer(canvas, doc):
+    canvas.saveState()
+    canvas.setFont("Helvetica", 7.5)
+    canvas.setFillColor(MUTED)
+    canvas.drawString(20 * mm, 12 * mm, "IGI Holdings — Attendance Intelligence · Part of Packages Group")
+    canvas.drawRightString(190 * mm, 12 * mm, f"Page {doc.page}")
+    canvas.restoreState()
+
+
+def generate_department_report(dept: str, days: int, emps: list[dict]) -> bytes:
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=18 * mm, bottomMargin=18 * mm,
+                             leftMargin=20 * mm, rightMargin=20 * mm)
+    generated = datetime.datetime.now().strftime("%d %b %Y, %H:%M")
+    flow = _header_flow(
+        f"Attendance Report — {dept}",
+        f"Last {days} days · Generated {generated}",
+    )
+
+    n = len(emps) or 1
+    kpis = [
+        ("Employees", n),
+        ("Average late rate", f'{round(sum(e["latePct"] for e in emps) / n, 1)}%'),
+        ("Average early-leave rate", f'{round(sum(e["earlyPct"] for e in emps) / n, 1)}%'),
+        ("Average overtime", f'{round(sum(e["otHours"] for e in emps) / n, 1)}h'),
+        ("Missing punches (total)", sum(e["missing"] for e in emps)),
+        ("Flagged as not punctual", sum(1 for e in emps if e.get("flagged"))),
+    ]
+    flow.append(_kpi_table(kpis))
+
+    top = sorted(emps, key=lambda e: -e["latePct"])[:12]
+    flow.append(Paragraph("Late rate — highest 12 employees", STYLE_H2))
+    flow.append(_bar_chart(
+        [e["name"].split()[0] + " " + (e["name"].split()[-1][:1] + "." if len(e["name"].split()) > 1 else "") for e in top],
+        [e["latePct"] for e in top],
+    ))
+
+    flow.append(Paragraph(f"All employees ({n})", STYLE_H2))
+    flow.append(Paragraph("Sorted by anomaly score — deviation from department norms plus missing punches.", STYLE_NOTE))
+    flow.append(Spacer(1, 6))
+    flow.append(_employee_table(emps))
+
+    doc.build(flow, onFirstPage=_footer, onLaterPages=_footer)
+    return buf.getvalue()
+
+
+CODE_LABELS = {
+    "P": "On time", "L": "Late", "E": "Early leave", "M": "Missing punch",
+    "V": "Leave", "R": "Rest day", "H": "Holiday",
+}
+
+
+def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], days: int) -> bytes:
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=18 * mm, bottomMargin=18 * mm,
+                             leftMargin=20 * mm, rightMargin=20 * mm)
+    generated = datetime.datetime.now().strftime("%d %b %Y, %H:%M")
+    flow = _header_flow(
+        f"Attendance Report — {emp['name']}",
+        f"{emp['dept']} · {emp.get('grade') or '—'} · ID {emp['emp_no']} · Last {days} days · Generated {generated}",
+    )
+
+    kpis = [
+        ("Late", f'{stats["latePct"]}% ({stats["late"]} of {stats["scheduled"]} days, avg {stats["avgLateMin"]}m)'),
+        ("Early leave", f'{stats["earlyPct"]}% ({stats["early"]} days)'),
+        ("Overtime", f'{stats["otHours"]}h across {stats["otDays"]} days'),
+        ("Missing punches", stats["missing"]),
+        ("Status", "Flagged — not punctual" if stats.get("flagged") else "Within normal range"),
+    ]
+    flow.append(_kpi_table(kpis))
+
+    counts = {}
+    for d in daily_rows:
+        counts[d["code"]] = counts.get(d["code"], 0) + 1
+    flow.append(Paragraph("Attendance composition", STYLE_H2))
+    mix_rows = [["Type", "Days"]] + [[CODE_LABELS.get(c, c), str(n)] for c, n in sorted(counts.items(), key=lambda x: -x[1])]
+    mix_table = Table(mix_rows, colWidths=[120, 60])
+    mix_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), ACCENT),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTSIZE", (0, 0), (-1, -1), 8.5),
+        ("GRID", (0, 0), (-1, -1), 0.5, BORDER),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]))
+    flow.append(mix_table)
+
+    trend_rows = [d for d in daily_rows if d["code"] not in ("R", "H")]
+    step = max(1, len(trend_rows) // 26)
+    sampled = trend_rows[::step]
+    if sampled:
+        flow.append(Paragraph("Late minutes over time", STYLE_H2))
+        flow.append(_line_chart(
+            [d["date"][5:] for d in sampled],
+            [("Late (min)", [d["late_min"] or 0 for d in sampled], DANGER)],
+        ))
+
+    exceptions = [d for d in daily_rows if d["code"] in ("L", "E", "M")]
+    flow.append(Paragraph(f"Exception log ({len(exceptions)} days)", STYLE_H2))
+    flow.append(Paragraph("Late arrivals, early departures, and missing punches only — normal days are excluded for brevity.", STYLE_NOTE))
+    flow.append(Spacer(1, 6))
+    if exceptions:
+        header = ["Date", "Day", "Type", "Time in", "Time out", "Late (min)"]
+        rows = [header]
+        for d in exceptions[:120]:
+            rows.append([d["date"], (d.get("day_name") or "")[:3], CODE_LABELS.get(d["code"], d["code"]),
+                         d.get("time_in") or "—", d.get("time_out") or "—", str(d["late_min"] or 0)])
+        t = Table(rows, repeatRows=1, colWidths=[65, 35, 75, 60, 60, 60])
+        style = [
+            ("BACKGROUND", (0, 0), (-1, 0), ACCENT),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTSIZE", (0, 0), (-1, -1), 8),
+            ("GRID", (0, 0), (-1, -1), 0.5, BORDER),
+            ("TOPPADDING", (0, 0), (-1, -1), 3),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ]
+        for i in range(1, len(rows)):
+            if i % 2 == 0:
+                style.append(("BACKGROUND", (0, i), (-1, i), ROW_ALT))
+        t.setStyle(TableStyle(style))
+        flow.append(t)
+        if len(exceptions) > 120:
+            flow.append(Spacer(1, 4))
+            flow.append(Paragraph(f"Showing the first 120 of {len(exceptions)} exception days.", STYLE_NOTE))
+    else:
+        flow.append(Paragraph("No late, early-leave, or missing-punch days in this period.", STYLE_BODY))
+
+    doc.build(flow, onFirstPage=_footer, onLaterPages=_footer)
+    return buf.getvalue()
