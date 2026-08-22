@@ -21,7 +21,7 @@ EMP_AGG_SQL = """
         SUM(CASE WHEN a.ot_min > 0 THEN 1 ELSE 0 END) AS ot_days,
         AVG(CASE WHEN a.code='L' THEN a.late_min END) AS avg_late_min
     FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
-    WHERE a.date >= ?
+    WHERE a.date >= %s
     {dept_filter}
     GROUP BY e.emp_no
 """
@@ -34,7 +34,7 @@ def cutoff(days: int) -> str:
 
 def employee_rows(days: int, dept: str | None = None):
     cut = cutoff(days)
-    sql = EMP_AGG_SQL.format(dept_filter="AND e.dept = ?" if dept else "")
+    sql = EMP_AGG_SQL.format(dept_filter="AND e.dept = %s" if dept else "")
     params = (cut, dept) if dept else (cut,)
     with get_conn() as conn:
         rows = conn.execute(sql, params).fetchall()
@@ -55,7 +55,11 @@ def employee_rows(days: int, dept: str | None = None):
             "early": early, "earlyPct": early_pct, "missing": missing,
             "otHours": ot_hours, "otDays": ot_days,
             "otPct": round(100 * ot_days / scheduled, 1) if scheduled else 0.0,
-            "avgLateMin": round(r["avg_late_min"] or 0, 1),
+            # Postgres' AVG() returns a Decimal, not a float (SQLite returns
+            # float) -- cast explicitly so downstream arithmetic (e.g.
+            # score_anomalies adding this to a float score) doesn't blow up
+            # on a Decimal/float type mismatch.
+            "avgLateMin": round(float(r["avg_late_min"] or 0), 1),
         })
     return out
 

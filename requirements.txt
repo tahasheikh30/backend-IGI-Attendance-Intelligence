@@ -3,3 +3,4 @@ uvicorn[standard]==0.30.6
 openpyxl==3.1.5
 python-multipart==0.0.9
 reportlab==4.2.5
+psycopg2-binary==2.9.9

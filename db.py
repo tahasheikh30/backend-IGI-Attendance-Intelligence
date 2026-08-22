@@ -1,26 +1,29 @@
 """
-SQLite storage layer for the attendance system.
+PostgreSQL storage layer for the attendance system.
 
 Every uploaded Excel file is parsed into per-employee, per-day rows and
 upserted into the `attendance` table keyed on (emp_no, date). Re-uploading
 a period updates those rows in place; new dates are simply appended. This
 is what gives us a rolling history instead of only ever seeing the last
-upload. `retention_days` controls how far back queries will look by
+upload. `RETENTION_DAYS` controls how far back queries will look by
 default (365 = one year) -- rows older than that are not deleted, just
 excluded from the default analytics window, so nothing is silently lost.
+
+Connects via DATABASE_URL (the standard env var name Railway, Render,
+Heroku, and most Postgres hosts use) — see the README's Deployment
+section for how to get one and set it up locally.
 """
 
-import sqlite3
 import os
 from contextlib import contextmanager
 
-# DATA_DIR lets a deploy target point the database at a persistent volume
-# instead of the app's own (often ephemeral) filesystem — see README's
-# Deployment section for why this matters on Railway/Render specifically.
-DATA_DIR = os.environ.get("DATA_DIR", os.path.dirname(__file__))
-os.makedirs(DATA_DIR, exist_ok=True)
-DB_PATH = os.path.join(DATA_DIR, "attendance.db")
+import psycopg2
+import psycopg2.extras
+from psycopg2.pool import ThreadedConnectionPool
+
 RETENTION_DAYS = 365
+
+DATABASE_URL = os.environ.get("DATABASE_URL")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS employees (
@@ -33,7 +36,7 @@ CREATE TABLE IF NOT EXISTS employees (
 
 CREATE TABLE IF NOT EXISTS attendance (
     emp_no TEXT NOT NULL,
-    date TEXT NOT NULL,          -- ISO yyyy-mm-dd
+    date TEXT NOT NULL,          -- ISO yyyy-mm-dd (kept as text -- see note below)
     day_name TEXT,
     shift TEXT,
     shift_start TEXT,
@@ -50,7 +53,7 @@ CREATE TABLE IF NOT EXISTS attendance (
 );
 
 CREATE TABLE IF NOT EXISTS upload_batches (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id SERIAL PRIMARY KEY,
     filename TEXT,
     uploaded_at TEXT,
     period_start TEXT,
@@ -62,6 +65,57 @@ CREATE TABLE IF NOT EXISTS upload_batches (
 CREATE INDEX IF NOT EXISTS idx_attendance_date ON attendance(date);
 CREATE INDEX IF NOT EXISTS idx_attendance_emp ON attendance(emp_no);
 """
+# Note on `date` staying TEXT: ISO 'yyyy-mm-dd' strings sort and compare
+# identically to a real DATE column for everything this app does (range
+# filters, MIN/MAX, ORDER BY), and keeping it as text avoids a data
+# migration/parsing step during ingestion. The one place this needs a cast
+# is the weekly-trend grouping in main.py, which casts to ::date there.
+
+
+class _ConnAdapter:
+    """
+    Thin wrapper so call sites can keep writing conn.execute(sql, params)
+    -- as they would against sqlite3 -- instead of conn.cursor().execute(...)
+    everywhere. Rows come back as psycopg2 RealDictRow, which (like
+    sqlite3.Row) supports both row["col"] access and dict(row).
+    """
+
+    def __init__(self, conn):
+        self.raw = conn  # the underlying psycopg2 connection, for callers
+                          # that need it directly (e.g. execute_values in ingest.py)
+
+    def execute(self, sql, params=()):
+        cur = self.raw.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+        cur.execute(sql, params)
+        return cur
+
+    def executemany(self, sql, params_list):
+        if not params_list:
+            return
+        cur = self.raw.cursor()
+        cur.executemany(sql, params_list)
+        cur.close()
+
+    def executescript(self, sql):
+        cur = self.raw.cursor()
+        cur.execute(sql)
+        cur.close()
+
+
+_pool = None
+
+
+def _get_pool():
+    global _pool
+    if _pool is None:
+        if not DATABASE_URL:
+            raise RuntimeError(
+                "DATABASE_URL is not set. Point it at your PostgreSQL instance "
+                "-- see the backend's README Deployment section for how to "
+                "provision one and set it locally or on Railway/Render."
+            )
+        _pool = ThreadedConnectionPool(1, 10, DATABASE_URL)
+    return _pool
 
 
 def init_db():
@@ -71,11 +125,14 @@ def init_db():
 
 @contextmanager
 def get_conn():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
+    pool = _get_pool()
+    conn = pool.getconn()
     try:
-        yield conn
+        wrapper = _ConnAdapter(conn)
+        yield wrapper
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
-        conn.close()
+        pool.putconn(conn)

@@ -1,0 +1,22 @@
+databases:
+  - name: attendance-db
+    plan: free
+    databaseName: attendance
+    user: attendance
+
+services:
+  - type: web
+    name: attendance-backend
+    runtime: python
+    rootDir: backend
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: CORS_ORIGINS
+        value: "*"          # tighten to your Vercel URL(s) once deployed
+      - key: DATABASE_URL
+        fromDatabase:
+          name: attendance-db
+          property: connectionString

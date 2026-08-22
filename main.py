@@ -137,12 +137,12 @@ def department_report(dept: str, days: int = 30):
 def employee_detail(emp_no: str, days: int = 365):
     cutoff = ac.cutoff(days)
     with get_conn() as conn:
-        emp = conn.execute("SELECT * FROM employees WHERE emp_no = ?", (emp_no,)).fetchone()
+        emp = conn.execute("SELECT * FROM employees WHERE emp_no = %s", (emp_no,)).fetchone()
         if not emp:
             raise HTTPException(404, "Employee not found")
         daily = conn.execute(
             "SELECT date, day_name, shift, time_in, time_out, late_min, ot_min, code, remarks "
-            "FROM attendance WHERE emp_no = ? AND date >= ? ORDER BY date", (emp_no, cutoff)
+            "FROM attendance WHERE emp_no = %s AND date >= %s ORDER BY date", (emp_no, cutoff)
         ).fetchall()
 
     stats_row = ac.score_anomalies(ac.employee_rows(days, emp["dept"]))
@@ -159,13 +159,13 @@ def employee_detail(emp_no: str, days: int = 365):
 @app.get("/api/employees/{emp_no}/report")
 def employee_report(emp_no: str, days: int = 365):
     with get_conn() as conn:
-        emp = conn.execute("SELECT * FROM employees WHERE emp_no = ?", (emp_no,)).fetchone()
+        emp = conn.execute("SELECT * FROM employees WHERE emp_no = %s", (emp_no,)).fetchone()
         if not emp:
             raise HTTPException(404, "Employee not found")
         cutoff = ac.cutoff(days)
         daily = conn.execute(
             "SELECT date, day_name, shift, time_in, time_out, late_min, ot_min, code, remarks "
-            "FROM attendance WHERE emp_no = ? AND date >= ? ORDER BY date", (emp_no, cutoff)
+            "FROM attendance WHERE emp_no = %s AND date >= %s ORDER BY date", (emp_no, cutoff)
         ).fetchall()
 
     stats_row = ac.score_anomalies(ac.employee_rows(days, emp["dept"]))
@@ -184,19 +184,19 @@ def employee_report(emp_no: str, days: int = 365):
 @app.get("/api/analytics")
 def analytics(days: int = 90, dept: str | None = None):
     cutoff = ac.cutoff(days)
-    dept_clause = "AND e.dept = ?" if dept else ""
+    dept_clause = "AND e.dept = %s" if dept else ""
     base_params = (cutoff, dept) if dept else (cutoff,)
 
     with get_conn() as conn:
         weekly = conn.execute(f"""
-            SELECT strftime('%Y-%W', a.date) AS wk, MIN(a.date) AS week_start,
+            SELECT to_char(a.date::date, 'IYYY-IW') AS wk, MIN(a.date) AS week_start,
                 SUM(CASE WHEN a.code NOT IN ('R','H') THEN 1 ELSE 0 END) AS scheduled,
                 SUM(CASE WHEN a.code='L' THEN 1 ELSE 0 END) AS late,
                 SUM(CASE WHEN a.code='E' THEN 1 ELSE 0 END) AS early,
                 SUM(CASE WHEN a.code='M' THEN 1 ELSE 0 END) AS missing,
                 SUM(a.ot_min) AS ot_min_total
             FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
-            WHERE a.date >= ? {dept_clause}
+            WHERE a.date >= %s {dept_clause}
             GROUP BY wk ORDER BY wk
         """, base_params).fetchall()
 
@@ -206,13 +206,13 @@ def analytics(days: int = 90, dept: str | None = None):
                 SUM(CASE WHEN a.code='L' THEN 1 ELSE 0 END) AS late,
                 SUM(CASE WHEN a.code='E' THEN 1 ELSE 0 END) AS early
             FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
-            WHERE a.date >= ? {dept_clause} AND a.day_name IS NOT NULL
+            WHERE a.date >= %s {dept_clause} AND a.day_name IS NOT NULL
             GROUP BY a.day_name
         """, base_params).fetchall()
 
         late_dist = conn.execute(f"""
             SELECT a.late_min FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
-            WHERE a.date >= ? {dept_clause} AND a.code = 'L'
+            WHERE a.date >= %s {dept_clause} AND a.code = 'L'
         """, base_params).fetchall()
 
         daily = conn.execute(f"""
@@ -220,7 +220,7 @@ def analytics(days: int = 90, dept: str | None = None):
                 SUM(CASE WHEN a.code NOT IN ('R','H') THEN 1 ELSE 0 END) AS scheduled,
                 SUM(CASE WHEN a.code='L' THEN 1 ELSE 0 END) AS late
             FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
-            WHERE a.date >= ? {dept_clause}
+            WHERE a.date >= %s {dept_clause}
             GROUP BY a.date ORDER BY a.date
         """, base_params).fetchall()
 

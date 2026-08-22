@@ -1,5 +1,5 @@
 """
-Parses a SAPUI5-style attendance export (.xlsx) and loads it into SQLite.
+Parses a SAPUI5-style attendance export (.xlsx) and loads it into PostgreSQL.
 
 Expected columns (matches the export this system was built against):
 Employee No, Employee Name, Employee Status, Company Name, Business Unit,
@@ -17,6 +17,7 @@ cheap read instead of re-deriving attendance logic per request.
 
 import datetime
 from openpyxl import load_workbook
+from psycopg2.extras import execute_values
 from db import get_conn
 
 
@@ -28,27 +29,26 @@ def _t2min(t):
 
 def _classify(shift, shift_end, time_out, remarks):
     remarks = (remarks or "").strip()
-    late_min = 0
     ot_min = 0
 
     if shift == "OFF" or "Rest Day" in remarks:
-        return "R", 0, 0
+        return "R", ot_min
     if "Holiday" in remarks and "Missing" not in remarks:
-        return "H", 0, 0
+        return "H", ot_min
     if "Leave" in remarks:
-        return "V", 0, 0
+        return "V", ot_min
     if "Missing" in remarks:
-        return "M", 0, 0
+        return "M", ot_min
 
     se, to = _t2min(shift_end), _t2min(time_out)
     if se is not None and to is not None and to > 0 and (to - se) > 30:
         ot_min = round(to - se)
 
     if "Late" in remarks:
-        return "L", 0, ot_min  # late_min filled by caller from the Late Coming column
+        return "L", ot_min
     if "Early Going" in remarks:
-        return "E", 0, ot_min
-    return "P", 0, ot_min
+        return "E", ot_min
+    return "P", ot_min
 
 
 def ingest_file(path: str, filename: str) -> dict:
@@ -73,7 +73,7 @@ def ingest_file(path: str, filename: str) -> dict:
         d = date.date().isoformat() if isinstance(date, datetime.datetime) else str(date)
         dates.append(d)
 
-        code, _, ot_min = _classify(shift, shift_end, time_out, remarks)
+        code, ot_min = _classify(shift, shift_end, time_out, remarks)
         late_min = round(_t2min(late) or 0) if code == "L" else 0
 
         records.append((
@@ -86,29 +86,42 @@ def ingest_file(path: str, filename: str) -> dict:
         ))
 
     with get_conn() as conn:
-        cur = conn.execute("INSERT INTO upload_batches (filename, uploaded_at, period_start, period_end, row_count, employee_count) VALUES (?,?,?,?,?,?)",
-                            (filename, datetime.datetime.now().isoformat(timespec="seconds"),
-                             min(dates) if dates else None, max(dates) if dates else None,
-                             len(records), len(employees)))
-        batch_id = cur.lastrowid
+        cur = conn.execute(
+            "INSERT INTO upload_batches (filename, uploaded_at, period_start, period_end, row_count, employee_count) "
+            "VALUES (%s,%s,%s,%s,%s,%s) RETURNING id",
+            (filename, datetime.datetime.now().isoformat(timespec="seconds"),
+             min(dates) if dates else None, max(dates) if dates else None,
+             len(records), len(employees)),
+        )
+        batch_id = cur.fetchone()["id"]
+        cur.close()
 
         conn.executemany(
-            "INSERT INTO employees (emp_no, name, dept, grade, status) VALUES (?,?,?,?,?) "
-            "ON CONFLICT(emp_no) DO UPDATE SET name=excluded.name, dept=excluded.dept, grade=excluded.grade, status=excluded.status",
+            "INSERT INTO employees (emp_no, name, dept, grade, status) VALUES (%s,%s,%s,%s,%s) "
+            "ON CONFLICT (emp_no) DO UPDATE SET name=EXCLUDED.name, dept=EXCLUDED.dept, "
+            "grade=EXCLUDED.grade, status=EXCLUDED.status",
             list(employees.values()),
         )
 
-        conn.executemany(
-            "INSERT INTO attendance (emp_no, date, day_name, shift, shift_start, shift_end, time_in, time_out, "
-            "late_min, early_min, ot_min, code, remarks, upload_batch_id) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(emp_no, date) DO UPDATE SET "
-            "day_name=excluded.day_name, shift=excluded.shift, shift_start=excluded.shift_start, "
-            "shift_end=excluded.shift_end, time_in=excluded.time_in, time_out=excluded.time_out, "
-            "late_min=excluded.late_min, early_min=excluded.early_min, ot_min=excluded.ot_min, "
-            "code=excluded.code, remarks=excluded.remarks, upload_batch_id=excluded.upload_batch_id",
-            [(*rec, batch_id) for rec in records],
-        )
+        # Bulk upsert via execute_values instead of one round-trip per row --
+        # matters once this is talking to a real (network-latency) Postgres
+        # host instead of a local SQLite file. page_size batches the INSERT
+        # into chunks so one upload doesn't build one enormous statement.
+        if records:
+            attendance_rows = [(*rec, batch_id) for rec in records]
+            execute_values(
+                conn.raw.cursor(),
+                "INSERT INTO attendance (emp_no, date, day_name, shift, shift_start, shift_end, "
+                "time_in, time_out, late_min, early_min, ot_min, code, remarks, upload_batch_id) "
+                "VALUES %s "
+                "ON CONFLICT (emp_no, date) DO UPDATE SET "
+                "day_name=EXCLUDED.day_name, shift=EXCLUDED.shift, shift_start=EXCLUDED.shift_start, "
+                "shift_end=EXCLUDED.shift_end, time_in=EXCLUDED.time_in, time_out=EXCLUDED.time_out, "
+                "late_min=EXCLUDED.late_min, early_min=EXCLUDED.early_min, ot_min=EXCLUDED.ot_min, "
+                "code=EXCLUDED.code, remarks=EXCLUDED.remarks, upload_batch_id=EXCLUDED.upload_batch_id",
+                attendance_rows,
+                page_size=500,
+            )
 
     return {
         "batch_id": batch_id,
