@@ -59,19 +59,25 @@ def list_uploads():
 @app.delete("/api/uploads/{batch_id}")
 def delete_upload(batch_id: int):
     """
-    Removes an entry from the upload history log only. The attendance rows
-    that upload contributed are NOT deleted -- they've already been merged
-    into the (emp_no, date) records, indistinguishable from rows other
-    uploads touched, and are what the whole app is built to preserve.
-    This just cleans up a duplicate/mistaken log entry.
+    Deletes the upload history entry AND any attendance rows still
+    attributed to it. Because ingestion upserts by (emp_no, date), a row's
+    upload_batch_id reflects whichever upload MOST RECENTLY touched it --
+    so if a later upload already overwrote a date this batch also touched,
+    that row now belongs to the later batch and is correctly left alone
+    here. This only removes what this specific upload still "owns".
     """
     with get_conn() as conn:
-        cur = conn.execute("DELETE FROM upload_batches WHERE id = %s", (batch_id,))
-        deleted = cur.rowcount
+        cur = conn.execute("DELETE FROM attendance WHERE upload_batch_id = %s", (batch_id,))
+        attendance_deleted = cur.rowcount
         cur.close()
-    if deleted == 0:
+
+        cur2 = conn.execute("DELETE FROM upload_batches WHERE id = %s", (batch_id,))
+        batch_deleted = cur2.rowcount
+        cur2.close()
+
+    if batch_deleted == 0:
         raise HTTPException(404, "Upload record not found")
-    return {"deleted": batch_id}
+    return {"deleted": batch_id, "attendance_rows_deleted": attendance_deleted}
 
 
 @app.get("/api/overview")
