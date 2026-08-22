@@ -56,6 +56,24 @@ def list_uploads():
     return [dict(r) for r in rows]
 
 
+@app.delete("/api/uploads/{batch_id}")
+def delete_upload(batch_id: int):
+    """
+    Removes an entry from the upload history log only. The attendance rows
+    that upload contributed are NOT deleted -- they've already been merged
+    into the (emp_no, date) records, indistinguishable from rows other
+    uploads touched, and are what the whole app is built to preserve.
+    This just cleans up a duplicate/mistaken log entry.
+    """
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM upload_batches WHERE id = %s", (batch_id,))
+        deleted = cur.rowcount
+        cur.close()
+    if deleted == 0:
+        raise HTTPException(404, "Upload record not found")
+    return {"deleted": batch_id}
+
+
 @app.get("/api/overview")
 def overview(days: int = 30):
     emps = ac.score_anomalies(ac.employee_rows(days))
