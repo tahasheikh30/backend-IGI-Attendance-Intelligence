@@ -1,13 +1,15 @@
 import os
 import tempfile
 
-from fastapi import FastAPI, UploadFile, File, HTTPException, Response
+from fastapi import FastAPI, UploadFile, File, HTTPException, Response, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
 from db import init_db, get_conn
 from ingest import ingest_file
 import analytics_core as ac
 import reports
+import auth
 
 app = FastAPI(title="Attendance Intelligence API")
 
@@ -35,8 +37,19 @@ def health():
     return {"status": "ok"}
 
 
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+@app.post("/api/auth/login")
+def login(body: LoginRequest, request: Request):
+    token = auth.login(request, body.username, body.password)
+    return {"access_token": token, "token_type": "bearer"}
+
+
 @app.post("/api/upload")
-async def upload(file: UploadFile = File(...)):
+async def upload(file: UploadFile = File(...), user: str = Depends(auth.require_auth)):
     if not file.filename.lower().endswith((".xlsx", ".xlsm")):
         raise HTTPException(400, "Please upload an .xlsx export from the attendance system")
     with tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx") as tmp:
@@ -50,14 +63,14 @@ async def upload(file: UploadFile = File(...)):
 
 
 @app.get("/api/uploads")
-def list_uploads():
+def list_uploads(user: str = Depends(auth.require_auth)):
     with get_conn() as conn:
         rows = conn.execute("SELECT * FROM upload_batches ORDER BY id DESC").fetchall()
     return [dict(r) for r in rows]
 
 
 @app.delete("/api/uploads/{batch_id}")
-def delete_upload(batch_id: int):
+def delete_upload(batch_id: int, user: str = Depends(auth.require_auth)):
     """
     Deletes the upload history entry AND any attendance rows still
     attributed to it. Because ingestion upserts by (emp_no, date), a row's
@@ -81,7 +94,7 @@ def delete_upload(batch_id: int):
 
 
 @app.get("/api/overview")
-def overview(days: int = 30):
+def overview(days: int = 30, user: str = Depends(auth.require_auth)):
     emps = ac.score_anomalies(ac.employee_rows(days))
     depts = {}
     for e in emps:
@@ -119,7 +132,7 @@ def overview(days: int = 30):
 
 
 @app.get("/api/departments")
-def list_departments():
+def list_departments(user: str = Depends(auth.require_auth)):
     with get_conn() as conn:
         rows = conn.execute(
             "SELECT dept, COUNT(*) as employees FROM employees GROUP BY dept ORDER BY dept"
@@ -128,7 +141,7 @@ def list_departments():
 
 
 @app.get("/api/departments/{dept}")
-def department_detail(dept: str, days: int = 30):
+def department_detail(dept: str, days: int = 30, user: str = Depends(auth.require_auth)):
     emps = ac.score_anomalies(ac.employee_rows(days, dept))
     if not emps:
         raise HTTPException(404, f"No data for department '{dept}' in this window")
@@ -145,7 +158,7 @@ def department_detail(dept: str, days: int = 30):
 
 
 @app.get("/api/departments/{dept}/report")
-def department_report(dept: str, days: int = 30):
+def department_report(dept: str, days: int = 30, user: str = Depends(auth.require_auth)):
     emps = ac.score_anomalies(ac.employee_rows(days, dept))
     if not emps:
         raise HTTPException(404, f"No data for department '{dept}' in this window")
@@ -158,7 +171,7 @@ def department_report(dept: str, days: int = 30):
 
 
 @app.get("/api/employees/{emp_no}")
-def employee_detail(emp_no: str, days: int = 365):
+def employee_detail(emp_no: str, days: int = 365, user: str = Depends(auth.require_auth)):
     cutoff = ac.cutoff(days)
     with get_conn() as conn:
         emp = conn.execute("SELECT * FROM employees WHERE emp_no = %s", (emp_no,)).fetchone()
@@ -181,7 +194,7 @@ def employee_detail(emp_no: str, days: int = 365):
 
 
 @app.get("/api/employees/{emp_no}/report")
-def employee_report(emp_no: str, days: int = 365):
+def employee_report(emp_no: str, days: int = 365, user: str = Depends(auth.require_auth)):
     with get_conn() as conn:
         emp = conn.execute("SELECT * FROM employees WHERE emp_no = %s", (emp_no,)).fetchone()
         if not emp:
@@ -206,7 +219,7 @@ def employee_report(emp_no: str, days: int = 365):
 
 
 @app.get("/api/analytics")
-def analytics(days: int = 90, dept: str | None = None):
+def analytics(days: int = 90, dept: str | None = None, user: str = Depends(auth.require_auth)):
     cutoff = ac.cutoff(days)
     dept_clause = "AND e.dept = %s" if dept else ""
     base_params = (cutoff, dept) if dept else (cutoff,)
