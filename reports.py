@@ -26,6 +26,7 @@ ACCENT = colors.HexColor("#1C74B8")
 ACCENT_DARK = colors.HexColor("#12507F")
 DANGER = colors.HexColor("#C0432A")
 WARN = colors.HexColor("#A5680B")
+SUCCESS = colors.HexColor("#0F6E56")
 MUTED = colors.HexColor("#6E7480")
 BORDER = colors.HexColor("#DCE3EC")
 ROW_ALT = colors.HexColor("#F5F7FA")
@@ -64,15 +65,16 @@ def _kpi_table(pairs):
 
 
 def _employee_table(emps, limit=None):
-    header = ["Name", "Dept", "Late %", "Early %", "OT hrs", "Missing", "Flagged"]
+    header = ["Name", "Dept", "Late %", "Early %", "OT hrs", "Missing", "Status"]
     rows = [header]
     shown = emps[:limit] if limit else emps
     for e in shown:
+        status = "Punctual" if e.get("punctual") else ("Flagged" if e.get("flagged") else "")
         rows.append([
             e["name"], e["dept"], f'{e["latePct"]}%', f'{e["earlyPct"]}%',
-            f'{e["otHours"]}h', str(e["missing"]), "Yes" if e.get("flagged") else "",
+            f'{e["otHours"]}h', str(e["missing"]), status,
         ])
-    t = Table(rows, repeatRows=1, colWidths=[95, 85, 42, 42, 42, 45, 42])
+    t = Table(rows, repeatRows=1, colWidths=[95, 85, 42, 42, 42, 45, 48])
     style = [
         ("BACKGROUND", (0, 0), (-1, 0), ACCENT),
         ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
@@ -88,6 +90,9 @@ def _employee_table(emps, limit=None):
             style.append(("BACKGROUND", (0, i), (-1, i), ROW_ALT))
         if e.get("flagged"):
             style.append(("TEXTCOLOR", (2, i), (2, i), DANGER))
+            style.append(("TEXTCOLOR", (6, i), (6, i), DANGER))
+        elif e.get("punctual"):
+            style.append(("TEXTCOLOR", (6, i), (6, i), SUCCESS))
     t.setStyle(TableStyle(style))
     return t
 
@@ -159,7 +164,9 @@ def generate_department_report(dept: str, days: int, emps: list[dict]) -> bytes:
         ("Average early-leave rate", f'{round(sum(e["earlyPct"] for e in emps) / n, 1)}%'),
         ("Average overtime", f'{round(sum(e["otHours"] for e in emps) / n, 1)}h'),
         ("Missing punches (total)", sum(e["missing"] for e in emps)),
+        ("Short shifts (late + left early)", sum(e.get("shortShift", 0) for e in emps)),
         ("Flagged as not punctual", sum(1 for e in emps if e.get("flagged"))),
+        ("Punctual employees", sum(1 for e in emps if e.get("punctual"))),
     ]
     flow.append(_kpi_table(kpis))
 
@@ -200,7 +207,10 @@ def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], day
         ("Early leave", f'{stats["earlyPct"]}% ({stats["early"]} days)'),
         ("Overtime", f'{stats["otHours"]}h across {stats["otDays"]} days'),
         ("Missing punches", stats["missing"]),
-        ("Status", "Flagged — not punctual" if stats.get("flagged") else "Within normal range"),
+        ("Short shifts (late + left early)", stats.get("shortShift", 0)),
+        ("Late but stayed for overtime", stats.get("lateWithOt", 0)),
+        ("Status", "Punctual" if stats.get("punctual") else
+                   ("Flagged — not punctual" if stats.get("flagged") else "Within normal range")),
     ]
     flow.append(_kpi_table(kpis))
 

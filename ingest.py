@@ -11,14 +11,48 @@ Each row becomes one (emp_no, date) record classified into a single code:
   P  on time            L  late            E  left early
   M  missing punch      V  on leave        R  rest day / off
   H  holiday
-Late/OT minutes are computed once here so every downstream query is a
+Late/early/OT minutes are computed once here so every downstream query is a
 cheap read instead of re-deriving attendance logic per request.
+
+--- Company attendance policy (2026) ---
+Lateness and early-leave are judged against fixed company standards, not
+whatever the source biometric system's own Remarks column says -- that
+system flags "Late" the instant someone is one minute past their exact
+shift start, with no grace period, which doesn't reflect how the company
+actually wants this treated:
+
+  - LATE_GRACE_TIME (09:30): arriving at or before this time is on-time,
+    even if the person's own shift technically starts earlier (e.g. 09:00).
+    A person is only marked late if they clock in AFTER 09:30.
+  - OFFICIAL_END_TIME (17:30): leaving at or after this time is a full day,
+    even if the person's own shift technically ends earlier. Leaving
+    BEFORE 17:30 counts as an early departure.
+
+Both only override a row's own shift_start/shift_end when that shift looks
+like a standard day shift (see _STANDARD_START_RANGE/_STANDARD_END_RANGE
+below) -- an employee on a genuinely different shift (e.g. an evening
+shift starting at 14:00) is judged against their own actual shift times
+instead, since the 09:30/17:30 standard wouldn't make sense for them.
+
+Overtime is a separate concept from "left late" -- it's still measured
+against the person's own actual scheduled shift_end, not the 17:30
+standard, since OT should reflect genuine extra hours worked relative to
+what they were scheduled for.
 """
 
 import datetime
 from openpyxl import load_workbook
 from psycopg2.extras import execute_values
 from db import get_conn
+
+LATE_GRACE_TIME = datetime.time(9, 30)
+OFFICIAL_END_TIME = datetime.time(17, 30)
+
+# Only apply the flat 09:30 / 17:30 company standard to shifts that already
+# look like a normal day shift -- guards against misjudging genuinely
+# different shift patterns (night shifts, split shifts, etc).
+_STANDARD_START_RANGE = (datetime.time(6, 0), datetime.time(11, 0))
+_STANDARD_END_RANGE = (datetime.time(14, 0), datetime.time(21, 0))
 
 
 def _t2min(t):
@@ -27,28 +61,63 @@ def _t2min(t):
     return None
 
 
-def _classify(shift, shift_end, time_out, remarks):
+def _late_cutoff(shift_start):
+    if shift_start is None:
+        return LATE_GRACE_TIME
+    if _STANDARD_START_RANGE[0] <= shift_start <= _STANDARD_START_RANGE[1]:
+        return max(shift_start, LATE_GRACE_TIME)
+    return shift_start
+
+
+def _early_cutoff(shift_end):
+    if shift_end is None:
+        return OFFICIAL_END_TIME
+    if _STANDARD_END_RANGE[0] <= shift_end <= _STANDARD_END_RANGE[1]:
+        return min(shift_end, OFFICIAL_END_TIME)
+    return shift_end
+
+
+def _classify(shift, shift_start, shift_end, time_in, time_out, remarks):
+    """Returns (code, late_min, early_min, ot_min)."""
     remarks = (remarks or "").strip()
-    ot_min = 0
 
     if shift == "OFF" or "Rest Day" in remarks:
-        return "R", ot_min
+        return "R", 0, 0, 0
     if "Holiday" in remarks and "Missing" not in remarks:
-        return "H", ot_min
+        return "H", 0, 0, 0
     if "Leave" in remarks:
-        return "V", ot_min
+        return "V", 0, 0, 0
     if "Missing" in remarks:
-        return "M", ot_min
+        return "M", 0, 0, 0
 
-    se, to = _t2min(shift_end), _t2min(time_out)
+    ti = _t2min(time_in)
+    to = _t2min(time_out)
+
+    late_min = 0
+    if ti is not None:
+        late_min = max(0, round(ti - _t2min(_late_cutoff(shift_start))))
+
+    early_min = 0
+    if to is not None and to > 0:
+        early_min = max(0, round(_t2min(_early_cutoff(shift_end)) - to))
+
+    ot_min = 0
+    se = _t2min(shift_end)
     if se is not None and to is not None and to > 0 and (to - se) > 30:
         ot_min = round(to - se)
 
-    if "Late" in remarks:
-        return "L", ot_min
-    if "Early Going" in remarks:
-        return "E", ot_min
-    return "P", ot_min
+    # Precedence matches the source system's own convention (a day that's
+    # both late and early gets coded "late" as the primary label) -- but
+    # early_min is still stored either way, so "came late AND left early"
+    # remains queryable downstream as its own distinct pattern.
+    if late_min > 0:
+        code = "L"
+    elif early_min > 0:
+        code = "E"
+    else:
+        code = "P"
+
+    return code, late_min, early_min, ot_min
 
 
 def ingest_file(path: str, filename: str) -> dict:
@@ -65,7 +134,11 @@ def ingest_file(path: str, filename: str) -> dict:
             continue
         (emp_no, name, status, company, dept, grade, date, day, shift,
          shift_start, clockin_id, shift_end, date_in, time_in, clockout_id,
-         date_out, time_out, late, early, remarks, holiday) = r[:21]
+         date_out, time_out, _legacy_late, _legacy_early, remarks, holiday) = r[:21]
+        # _legacy_late / _legacy_early are the source system's own
+        # "Late Coming" / "Early Going" columns -- no longer used, since
+        # late_min/early_min are now computed independently from the
+        # company's own grace-period policy above.
 
         emp_no = str(emp_no)
         employees[emp_no] = (emp_no, name, dept or "Unassigned", grade, status)
@@ -73,8 +146,7 @@ def ingest_file(path: str, filename: str) -> dict:
         d = date.date().isoformat() if isinstance(date, datetime.datetime) else str(date)
         dates.append(d)
 
-        code, ot_min = _classify(shift, shift_end, time_out, remarks)
-        late_min = round(_t2min(late) or 0) if code == "L" else 0
+        code, late_min, early_min, ot_min = _classify(shift, shift_start, shift_end, time_in, time_out, remarks)
 
         records.append((
             emp_no, d, day, shift,
@@ -82,7 +154,7 @@ def ingest_file(path: str, filename: str) -> dict:
             shift_end.strftime("%H:%M") if isinstance(shift_end, datetime.time) else None,
             time_in.strftime("%H:%M:%S") if isinstance(time_in, datetime.time) else None,
             time_out.strftime("%H:%M:%S") if isinstance(time_out, datetime.time) else None,
-            late_min, 0, ot_min, code, (remarks or "").strip(),
+            late_min, early_min, ot_min, code, (remarks or "").strip(),
         ))
 
     with get_conn() as conn:

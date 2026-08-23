@@ -127,8 +127,13 @@ def overview(days: int = 30, user: str = Depends(auth.require_auth)):
         "avgOtHours": round(sum(e["otHours"] for e in emps) / n, 1),
         "totalMissing": sum(e["missing"] for e in emps),
         "flagged": sum(1 for e in emps if e["flagged"]),
+        "punctual": sum(1 for e in emps if e["punctual"]),
+        "shortShiftTotal": sum(e["shortShift"] for e in emps),
+        "lateWithOtTotal": sum(e["lateWithOt"] for e in emps),
     }
-    return {"kpis": kpis, "departments": dept_summary, "topFlagged": emps[:10], "windowDays": days}
+    return {"kpis": kpis, "departments": dept_summary, "topFlagged": emps[:10],
+            "topPunctual": sorted((e for e in emps if e["punctual"]), key=lambda e: -e["scheduled"])[:10],
+            "windowDays": days}
 
 
 @app.get("/api/departments")
@@ -153,6 +158,9 @@ def department_detail(dept: str, days: int = 30, user: str = Depends(auth.requir
         "avgOtHours": round(sum(e["otHours"] for e in emps) / n, 1),
         "totalMissing": sum(e["missing"] for e in emps),
         "flagged": sum(1 for e in emps if e["flagged"]),
+        "punctual": sum(1 for e in emps if e["punctual"]),
+        "shortShiftTotal": sum(e["shortShift"] for e in emps),
+        "lateWithOtTotal": sum(e["lateWithOt"] for e in emps),
     }
     return {"dept": dept, "kpis": kpis, "employees": emps, "windowDays": days}
 

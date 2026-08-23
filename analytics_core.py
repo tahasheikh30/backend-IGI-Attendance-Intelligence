@@ -19,7 +19,13 @@ EMP_AGG_SQL = """
         SUM(CASE WHEN a.code='M' THEN 1 ELSE 0 END) AS missing,
         SUM(a.ot_min) AS ot_min_total,
         SUM(CASE WHEN a.ot_min > 0 THEN 1 ELSE 0 END) AS ot_days,
-        AVG(CASE WHEN a.code='L' THEN a.late_min END) AS avg_late_min
+        AVG(CASE WHEN a.code='L' THEN a.late_min END) AS avg_late_min,
+        -- Came late AND left early on the same day -- didn't serve the
+        -- full shift, distinct from "late" or "early" alone.
+        SUM(CASE WHEN a.late_min > 0 AND a.early_min > 0 THEN 1 ELSE 0 END) AS short_shift,
+        -- Came late but stayed into overtime -- often a very different
+        -- situation from a short shift, worth telling apart from it.
+        SUM(CASE WHEN a.late_min > 0 AND a.ot_min > 0 THEN 1 ELSE 0 END) AS late_with_ot
     FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
     WHERE a.date >= %s
     {dept_filter}
@@ -60,6 +66,8 @@ def employee_rows(days: int, dept: str | None = None):
             # score_anomalies adding this to a float score) doesn't blow up
             # on a Decimal/float type mismatch.
             "avgLateMin": round(float(r["avg_late_min"] or 0), 1),
+            "shortShift": r["short_shift"] or 0,
+            "lateWithOt": r["late_with_ot"] or 0,
         })
     return out
 
@@ -69,9 +77,14 @@ def score_anomalies(emps):
         return emps
     avg_late = sum(e["latePct"] for e in emps) / len(emps)
     for e in emps:
-        score = (e["latePct"] - avg_late) + e["missing"] * 10
+        score = (e["latePct"] - avg_late) + e["missing"] * 10 + e["shortShift"] * 5
         if e["late"] > 5:
             score += e["avgLateMin"] / 10
         e["anomalyScore"] = round(score, 1)
-        e["flagged"] = e["latePct"] >= 50 or e["missing"] >= 4
+        e["flagged"] = e["latePct"] >= 50 or e["missing"] >= 4 or e["shortShift"] >= 3
+        # Punctual: never late and no missing punches, with a real sample
+        # size behind it (scheduled >= 5) so one lucky week doesn't earn
+        # the badge. late == 0 already implies shortShift == 0 too, since
+        # a short shift requires a late arrival by definition.
+        e["punctual"] = e["scheduled"] >= 5 and e["late"] == 0 and e["missing"] == 0
     return sorted(emps, key=lambda x: -x["anomalyScore"])
