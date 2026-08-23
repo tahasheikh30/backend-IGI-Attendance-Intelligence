@@ -2,6 +2,12 @@
 Builds downloadable PDF reports with ReportLab (pure Python, no system
 dependencies like wkhtmltopdf/Cairo needed — just `pip install reportlab`).
 
+The IGI logo lives in this backend's own assets/ folder (not reached
+across to the frontend repo) since backend and frontend are deployed as
+separate services/repos — see LOGO_PATH below. It's drawn directly on
+every page's canvas (not as a flowable), so it repeats identically on
+page 2, 3, etc. of multi-page reports, not just the first page.
+
 Two entry points:
   generate_department_report(dept, days, emps)          -> bytes
   generate_employee_report(emp, stats, daily_rows, days) -> bytes
@@ -16,7 +22,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.platypus import (
-    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image,
+    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle,
 )
 from reportlab.graphics.shapes import Drawing
 from reportlab.graphics.charts.barcharts import VerticalBarChart
@@ -31,7 +37,8 @@ MUTED = colors.HexColor("#6E7480")
 BORDER = colors.HexColor("#DCE3EC")
 ROW_ALT = colors.HexColor("#F5F7FA")
 
-LOGO_PATH = os.path.join(os.path.dirname(__file__), "..", "frontend", "public", "assets", "igi-logo.png")
+LOGO_PATH = os.path.join(os.path.dirname(__file__), "assets", "igi-logo.png")
+LOGO_SIZE = 16 * mm  # square logo, drawn centered near the top of every page
 
 styles = getSampleStyleSheet()
 STYLE_TITLE = ParagraphStyle("ReportTitle", parent=styles["Title"], fontSize=18, textColor=ACCENT_DARK, spaceAfter=2)
@@ -42,14 +49,10 @@ STYLE_NOTE = ParagraphStyle("Note", parent=styles["Normal"], fontSize=8, textCol
 
 
 def _header_flow(title, subtitle):
-    flow = []
-    if os.path.exists(LOGO_PATH):
-        try:
-            flow.append(Image(LOGO_PATH, width=28 * mm, height=28 * mm))
-        except Exception:
-            pass
-    flow.append(Paragraph(title, STYLE_TITLE))
-    flow.append(Paragraph(subtitle, STYLE_SUB))
+    # The logo itself is drawn on the page canvas (see _page_decorations),
+    # not as a flowable here, so it repeats identically on every page
+    # instead of only appearing once at the very start of page 1.
+    flow = [Paragraph(title, STYLE_TITLE), Paragraph(subtitle, STYLE_SUB)]
     return flow
 
 
@@ -147,9 +150,31 @@ def _footer(canvas, doc):
     canvas.restoreState()
 
 
+def _draw_logo(canvas):
+    if not os.path.exists(LOGO_PATH):
+        return
+    try:
+        x = (A4[0] - LOGO_SIZE) / 2
+        y = A4[1] - LOGO_SIZE - 10 * mm
+        canvas.drawImage(LOGO_PATH, x, y, width=LOGO_SIZE, height=LOGO_SIZE,
+                          preserveAspectRatio=True, mask="auto")
+    except Exception:
+        # A missing or unreadable logo file should never break report
+        # generation -- the report is still useful without it.
+        pass
+
+
+def _page_decorations(canvas, doc):
+    """Drawn on every page: logo at the top, footer at the bottom."""
+    canvas.saveState()
+    _draw_logo(canvas)
+    canvas.restoreState()
+    _footer(canvas, doc)
+
+
 def generate_department_report(dept: str, days: int, emps: list[dict]) -> bytes:
     buf = io.BytesIO()
-    doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=18 * mm, bottomMargin=18 * mm,
+    doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=34 * mm, bottomMargin=18 * mm,
                              leftMargin=20 * mm, rightMargin=20 * mm)
     generated = datetime.datetime.now().strftime("%d %b %Y, %H:%M")
     flow = _header_flow(
@@ -182,7 +207,7 @@ def generate_department_report(dept: str, days: int, emps: list[dict]) -> bytes:
     flow.append(Spacer(1, 6))
     flow.append(_employee_table(emps))
 
-    doc.build(flow, onFirstPage=_footer, onLaterPages=_footer)
+    doc.build(flow, onFirstPage=_page_decorations, onLaterPages=_page_decorations)
     return buf.getvalue()
 
 
@@ -194,7 +219,7 @@ CODE_LABELS = {
 
 def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], days: int) -> bytes:
     buf = io.BytesIO()
-    doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=18 * mm, bottomMargin=18 * mm,
+    doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=34 * mm, bottomMargin=18 * mm,
                              leftMargin=20 * mm, rightMargin=20 * mm)
     generated = datetime.datetime.now().strftime("%d %b %Y, %H:%M")
     flow = _header_flow(
@@ -270,5 +295,5 @@ def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], day
     else:
         flow.append(Paragraph("No late, early-leave, or missing-punch days in this period.", STYLE_BODY))
 
-    doc.build(flow, onFirstPage=_footer, onLaterPages=_footer)
+    doc.build(flow, onFirstPage=_page_decorations, onLaterPages=_page_decorations)
     return buf.getvalue()

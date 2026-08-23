@@ -27,12 +27,22 @@ actually wants this treated:
   - OFFICIAL_END_TIME (17:30): leaving at or after this time is a full day,
     even if the person's own shift technically ends earlier. Leaving
     BEFORE 17:30 counts as an early departure.
+  - EARLY_BIRD_TIME (09:10) / EARLY_BIRD_FLEX_LEAVE_TIME (17:15): arriving
+    at or before 09:10 earns the flexibility to leave any time from 17:15
+    onward without being flagged as an early departure -- they showed up
+    early, so leaving 15 minutes ahead of the standard 17:30 isn't treated
+    as leaving early. This only loosens the early-leave threshold; it
+    never affects whether someone is marked late.
 
-Both only override a row's own shift_start/shift_end when that shift looks
-like a standard day shift (see _STANDARD_START_RANGE/_STANDARD_END_RANGE
-below) -- an employee on a genuinely different shift (e.g. an evening
-shift starting at 14:00) is judged against their own actual shift times
-instead, since the 09:30/17:30 standard wouldn't make sense for them.
+Both LATE_GRACE_TIME and OFFICIAL_END_TIME only override a row's own
+shift_start/shift_end when that shift looks like a standard day shift
+(see _STANDARD_START_RANGE/_STANDARD_END_RANGE below) -- an employee on a
+genuinely different shift (e.g. an evening shift starting at 14:00) is
+judged against their own actual shift times instead, since the
+09:30/17:30 standard wouldn't make sense for them. The early-bird
+flexibility naturally only ever applies to standard-shift employees too,
+since anyone on a materially different shift wouldn't be clocking in
+anywhere near 09:10 in the first place.
 
 Overtime is a separate concept from "left late" -- it's still measured
 against the person's own actual scheduled shift_end, not the 17:30
@@ -47,6 +57,8 @@ from db import get_conn
 
 LATE_GRACE_TIME = datetime.time(9, 30)
 OFFICIAL_END_TIME = datetime.time(17, 30)
+EARLY_BIRD_TIME = datetime.time(9, 10)
+EARLY_BIRD_FLEX_LEAVE_TIME = datetime.time(17, 15)
 
 # Only apply the flat 09:30 / 17:30 company standard to shifts that already
 # look like a normal day shift -- guards against misjudging genuinely
@@ -69,12 +81,20 @@ def _late_cutoff(shift_start):
     return shift_start
 
 
-def _early_cutoff(shift_end):
+def _early_cutoff(shift_end, arrived_early):
+    # An early-bird arrival earns a looser (earlier) leave threshold,
+    # taking priority over the normal shift_end-based cutoff.
+    if arrived_early:
+        return EARLY_BIRD_FLEX_LEAVE_TIME
     if shift_end is None:
         return OFFICIAL_END_TIME
     if _STANDARD_END_RANGE[0] <= shift_end <= _STANDARD_END_RANGE[1]:
         return min(shift_end, OFFICIAL_END_TIME)
     return shift_end
+
+
+def _is_standard_shift(shift_start):
+    return shift_start is None or (_STANDARD_START_RANGE[0] <= shift_start <= _STANDARD_START_RANGE[1])
 
 
 def _classify(shift, shift_start, shift_end, time_in, time_out, remarks):
@@ -97,9 +117,19 @@ def _classify(shift, shift_start, shift_end, time_in, time_out, remarks):
     if ti is not None:
         late_min = max(0, round(ti - _t2min(_late_cutoff(shift_start))))
 
+    # Guarded the same way as the late/early standard overrides: a
+    # midnight-shift employee clocking in at 00:01 is NOT an "early bird"
+    # for a 09:00 schedule just because 00:01 is numerically before 09:10 --
+    # only a genuine standard-day-shift employee qualifies.
+    arrived_early = (
+        ti is not None
+        and ti <= _t2min(EARLY_BIRD_TIME)
+        and _is_standard_shift(shift_start)
+    )
+
     early_min = 0
     if to is not None and to > 0:
-        early_min = max(0, round(_t2min(_early_cutoff(shift_end)) - to))
+        early_min = max(0, round(_t2min(_early_cutoff(shift_end, arrived_early)) - to))
 
     ot_min = 0
     se = _t2min(shift_end)
