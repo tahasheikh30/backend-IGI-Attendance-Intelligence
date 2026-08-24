@@ -12,7 +12,7 @@ WEEKDAY_ORDER = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturd
 
 EMP_AGG_SQL = """
     SELECT
-        e.emp_no, e.name, e.dept, e.grade,
+        e.emp_no, e.name, e.dept, e.grade, e.company,
         SUM(CASE WHEN a.code NOT IN ('R','H') THEN 1 ELSE 0 END) AS scheduled,
         SUM(CASE WHEN a.code='L' THEN 1 ELSE 0 END) AS late,
         SUM(CASE WHEN a.code='E' THEN 1 ELSE 0 END) AS early,
@@ -29,6 +29,7 @@ EMP_AGG_SQL = """
     FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
     WHERE a.date >= %s
     {dept_filter}
+    {company_filter}
     GROUP BY e.emp_no
 """
 
@@ -38,10 +39,17 @@ def cutoff(days: int) -> str:
     return (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
 
 
-def employee_rows(days: int, dept: str | None = None):
+def employee_rows(days: int, dept: str | None = None, company: str | None = None):
     cut = cutoff(days)
-    sql = EMP_AGG_SQL.format(dept_filter="AND e.dept = %s" if dept else "")
-    params = (cut, dept) if dept else (cut,)
+    sql = EMP_AGG_SQL.format(
+        dept_filter="AND e.dept = %s" if dept else "",
+        company_filter="AND e.company = %s" if company else "",
+    )
+    params = [cut]
+    if dept:
+        params.append(dept)
+    if company:
+        params.append(company)
     with get_conn() as conn:
         rows = conn.execute(sql, params).fetchall()
 
@@ -57,6 +65,7 @@ def employee_rows(days: int, dept: str | None = None):
         early_pct = round(100 * early / scheduled, 1) if scheduled else 0.0
         out.append({
             "empNo": r["emp_no"], "name": r["name"], "dept": r["dept"], "grade": r["grade"],
+            "company": r["company"],
             "scheduled": scheduled, "late": late, "latePct": late_pct,
             "early": early, "earlyPct": early_pct, "missing": missing,
             "otHours": ot_hours, "otDays": ot_days,

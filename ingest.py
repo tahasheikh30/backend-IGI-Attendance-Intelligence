@@ -171,7 +171,7 @@ def ingest_file(path: str, filename: str) -> dict:
         # company's own grace-period policy above.
 
         emp_no = str(emp_no)
-        employees[emp_no] = (emp_no, name, dept or "Unassigned", grade, status)
+        employees[emp_no] = (emp_no, name, dept or "Unassigned", grade, status, company)
 
         d = date.date().isoformat() if isinstance(date, datetime.datetime) else str(date)
         dates.append(d)
@@ -199,9 +199,9 @@ def ingest_file(path: str, filename: str) -> dict:
         cur.close()
 
         conn.executemany(
-            "INSERT INTO employees (emp_no, name, dept, grade, status) VALUES (%s,%s,%s,%s,%s) "
+            "INSERT INTO employees (emp_no, name, dept, grade, status, company) VALUES (%s,%s,%s,%s,%s,%s) "
             "ON CONFLICT (emp_no) DO UPDATE SET name=EXCLUDED.name, dept=EXCLUDED.dept, "
-            "grade=EXCLUDED.grade, status=EXCLUDED.status",
+            "grade=EXCLUDED.grade, status=EXCLUDED.status, company=EXCLUDED.company",
             list(employees.values()),
         )
 

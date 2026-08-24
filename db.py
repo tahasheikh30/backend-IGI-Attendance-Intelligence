@@ -31,8 +31,15 @@ CREATE TABLE IF NOT EXISTS employees (
     name TEXT NOT NULL,
     dept TEXT NOT NULL,
     grade TEXT,
-    status TEXT
+    status TEXT,
+    company TEXT
 );
+
+-- ADD COLUMN IF NOT EXISTS makes this safe to run on every startup, even
+-- against a database created before the `company` column existed --
+-- Postgres just no-ops if it's already there. This is the only "migration"
+-- mechanism this app has; there's no separate migration runner.
+ALTER TABLE employees ADD COLUMN IF NOT EXISTS company TEXT;
 
 CREATE TABLE IF NOT EXISTS attendance (
     emp_no TEXT NOT NULL,
@@ -64,6 +71,7 @@ CREATE TABLE IF NOT EXISTS upload_batches (
 
 CREATE INDEX IF NOT EXISTS idx_attendance_date ON attendance(date);
 CREATE INDEX IF NOT EXISTS idx_attendance_emp ON attendance(emp_no);
+CREATE INDEX IF NOT EXISTS idx_employees_company ON employees(company);
 """
 # Note on `date` staying TEXT: ISO 'yyyy-mm-dd' strings sort and compare
 # identically to a real DATE column for everything this app does (range

@@ -94,8 +94,8 @@ def delete_upload(batch_id: int, user: str = Depends(auth.require_auth)):
 
 
 @app.get("/api/overview")
-def overview(days: int = 30, user: str = Depends(auth.require_auth)):
-    emps = ac.score_anomalies(ac.employee_rows(days))
+def overview(days: int = 30, company: str | None = None, user: str = Depends(auth.require_auth)):
+    emps = ac.score_anomalies(ac.employee_rows(days, company=company))
     depts = {}
     for e in emps:
         d = depts.setdefault(e["dept"], {"dept": e["dept"], "employees": 0, "late": 0, "early": 0,
@@ -139,7 +139,18 @@ def overview(days: int = 30, user: str = Depends(auth.require_auth)):
 
     return {"kpis": kpis, "departments": dept_summary, "flaggedEmployees": flagged_employees,
             "topPunctual": sorted((e for e in emps if e["punctual"]), key=lambda e: -e["scheduled"])[:10],
-            "windowDays": days}
+            "windowDays": days, "company": company}
+
+
+@app.get("/api/companies")
+def list_companies(user: str = Depends(auth.require_auth)):
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT company, COUNT(*) as employees FROM employees "
+            "WHERE company IS NOT NULL AND company != '' "
+            "GROUP BY company ORDER BY company"
+        ).fetchall()
+    return [dict(r) for r in rows]
 
 
 @app.get("/api/departments")
