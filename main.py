@@ -131,7 +131,13 @@ def overview(days: int = 30, user: str = Depends(auth.require_auth)):
         "shortShiftTotal": sum(e["shortShift"] for e in emps),
         "lateWithOtTotal": sum(e["lateWithOt"] for e in emps),
     }
-    return {"kpis": kpis, "departments": dept_summary, "topFlagged": emps[:10],
+    # "Needs attention" shows every flagged employee, not a top-N slice --
+    # this is the list HR actually needs to act on, so truncating it would
+    # hide people who need follow-up. emps is already sorted by anomaly
+    # score (descending) from score_anomalies, so the worst cases lead.
+    flagged_employees = [e for e in emps if e["flagged"]]
+
+    return {"kpis": kpis, "departments": dept_summary, "flaggedEmployees": flagged_employees,
             "topPunctual": sorted((e for e in emps if e["punctual"]), key=lambda e: -e["scheduled"])[:10],
             "windowDays": days}
 
@@ -284,11 +290,17 @@ def analytics(days: int = 90, dept: str | None = None, user: str = Depends(auth.
     day_of_week = []
     for day in ac.WEEKDAY_ORDER:
         r = dow_map.get(day)
-        sched = (r["scheduled"] if r else 0) or 1
+        sched_raw = (r["scheduled"] if r else 0) or 0
+        sched = sched_raw or 1
         day_of_week.append({
             "day": day, "shortDay": day[:3],
             "latePct": round(100 * ((r["late"] if r else 0) or 0) / sched, 1) if r else 0,
             "earlyPct": round(100 * ((r["early"] if r else 0) or 0) / sched, 1) if r else 0,
+            # Weekend bars are typically based on a tiny fraction of staff
+            # (a dedicated on-call/rotational group), not the whole
+            # company -- surfacing the real sample size keeps that from
+            # reading as "the whole company's weekend late rate."
+            "scheduled": sched_raw,
         })
 
     buckets = [(0, 15), (15, 30), (30, 60), (60, 120), (120, 10_000)]
@@ -322,10 +334,10 @@ def analytics(days: int = 90, dept: str | None = None, user: str = Depends(auth.
         d["missing"] += e["missing"]
         d["scheduled"] += e["scheduled"]
         d["otDays"] += e["otDays"]
-    dept_radar = []
+    dept_comparison = []
     for d in sorted(dept_group.values(), key=lambda x: -x["employees"])[:6]:
         sched = d["scheduled"] or 1
-        dept_radar.append({
+        dept_comparison.append({
             "dept": d["dept"],
             "Late %": round(100 * d["late"] / sched, 1),
             "Early leave %": round(100 * d["early"] / sched, 1),
@@ -343,7 +355,7 @@ def analytics(days: int = 90, dept: str | None = None, user: str = Depends(auth.
         "dayOfWeek": day_of_week,
         "lateDistribution": late_distribution,
         "dailyHeatmap": daily_heatmap,
-        "deptRadar": dept_radar,
+        "deptComparison": dept_comparison,
         "mostPunctual": most_punctual,
         "needsAttention": needs_attention,
     }
