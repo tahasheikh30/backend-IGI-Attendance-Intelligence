@@ -159,11 +159,18 @@ def list_companies(user: str = Depends(auth.require_auth)):
 
 
 @app.get("/api/departments")
-def list_departments(user: str = Depends(auth.require_auth)):
+def list_departments(company: str | None = None, user: str = Depends(auth.require_auth)):
     with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT dept, COUNT(*) as employees FROM employees GROUP BY dept ORDER BY dept"
-        ).fetchall()
+        if company:
+            rows = conn.execute(
+                "SELECT dept, COUNT(*) as employees FROM employees "
+                "WHERE company = %s GROUP BY dept ORDER BY dept",
+                (company,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT dept, COUNT(*) as employees FROM employees GROUP BY dept ORDER BY dept"
+            ).fetchall()
     return [dict(r) for r in rows]
 
 
