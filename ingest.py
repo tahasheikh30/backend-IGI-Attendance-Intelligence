@@ -97,6 +97,71 @@ def _is_standard_shift(shift_start):
     return shift_start is None or (_STANDARD_START_RANGE[0] <= shift_start <= _STANDARD_START_RANGE[1])
 
 
+# --- Column mapping -----------------------------------------------------
+# Different exports from the source biometric/HR system have shipped with
+# slightly different column sets and orderings (e.g. some include an
+# "Employee Status" column, some call the department column "Business
+# Unit" and others just "Department", and its position relative to
+# "Company Name"/"Grade" isn't fixed). Reading by fixed position (the old
+# r[:21] unpacking) silently misaligns every field the moment a real-world
+# export doesn't match exactly -- so instead we read the header row once
+# and map each logical field to whatever column name is actually present.
+#
+# Each logical field lists its accepted header aliases, checked in order,
+# case-insensitively. Fields not in REQUIRED_FIELDS are optional -- if
+# absent, that value is just None/unused downstream.
+_COLUMN_ALIASES = {
+    "emp_no": ["Employee No", "Employee Number", "Emp No", "EmpNo"],
+    "name": ["Employee Name", "Name"],
+    "status": ["Employee Status", "Status"],
+    "company": ["Company Name", "Company"],
+    "dept": ["Business Unit", "Department", "Dept"],
+    "grade": ["Grade"],
+    "date": ["Date"],
+    "day": ["Day"],
+    "shift": ["Shift(DWS)", "Shift"],
+    "shift_start": ["Shift Start Time"],
+    "shift_end": ["Shift End Time"],
+    "time_in": ["Time In"],
+    "time_out": ["Time Out"],
+    "remarks": ["Remarks"],
+}
+
+# Every field the ingester actually needs to classify attendance. Anything
+# not in this set (status, day, grade) is nice-to-have but optional.
+_REQUIRED_FIELDS = ["emp_no", "name", "dept", "date", "shift", "shift_start", "shift_end", "time_in", "time_out"]
+
+
+def _build_column_map(ws):
+    """Reads the header row and returns {logical_field: column_index}."""
+    header_row = next(ws.iter_rows(min_row=1, max_row=1, values_only=True), ())
+    header_lookup = {str(h).strip().lower(): i for i, h in enumerate(header_row) if h is not None}
+
+    col_map = {}
+    for field, aliases in _COLUMN_ALIASES.items():
+        for alias in aliases:
+            i = header_lookup.get(alias.strip().lower())
+            if i is not None:
+                col_map[field] = i
+                break
+
+    missing = [f for f in _REQUIRED_FIELDS if f not in col_map]
+    if missing:
+        found_headers = ", ".join(str(h) for h in header_row if h is not None)
+        raise ValueError(
+            "This spreadsheet is missing expected column(s): "
+            f"{', '.join(missing)}. Columns found in the file: {found_headers}"
+        )
+    return col_map
+
+
+def _cell(row, col_map, field):
+    i = col_map.get(field)
+    if i is None or i >= len(row):
+        return None
+    return row[i]
+
+
 def _classify(shift, shift_start, shift_end, time_in, time_out, remarks):
     """Returns (code, late_min, early_min, ot_min)."""
     remarks = (remarks or "").strip()
@@ -153,6 +218,8 @@ def _classify(shift, shift_start, shift_end, time_in, time_out, remarks):
 def ingest_file(path: str, filename: str) -> dict:
     wb = load_workbook(path, data_only=True)
     ws = wb.active
+
+    col_map = _build_column_map(ws)
     rows = list(ws.iter_rows(min_row=2, values_only=True))
 
     employees = {}
@@ -160,14 +227,26 @@ def ingest_file(path: str, filename: str) -> dict:
     dates = []
 
     for r in rows:
-        if r[0] is None:
+        emp_no = _cell(r, col_map, "emp_no")
+        if emp_no is None:
             continue
-        (emp_no, name, status, company, dept, grade, date, day, shift,
-         shift_start, clockin_id, shift_end, date_in, time_in, clockout_id,
-         date_out, time_out, _legacy_late, _legacy_early, remarks, holiday) = r[:21]
-        # _legacy_late / _legacy_early are the source system's own
-        # "Late Coming" / "Early Going" columns -- no longer used, since
-        # late_min/early_min are now computed independently from the
+
+        name = _cell(r, col_map, "name")
+        company = _cell(r, col_map, "company")
+        dept = _cell(r, col_map, "dept")
+        grade = _cell(r, col_map, "grade")
+        status = _cell(r, col_map, "status")  # optional -- None if the export doesn't include it
+        date = _cell(r, col_map, "date")
+        day = _cell(r, col_map, "day")
+        shift = _cell(r, col_map, "shift")
+        shift_start = _cell(r, col_map, "shift_start")
+        shift_end = _cell(r, col_map, "shift_end")
+        time_in = _cell(r, col_map, "time_in")
+        time_out = _cell(r, col_map, "time_out")
+        remarks = _cell(r, col_map, "remarks")
+        # "Late Coming" / "Early Going" (source system's own flags) and
+        # "Holiday" are not read here -- they're no longer used, since
+        # late_min/early_min are computed independently from the
         # company's own grace-period policy above.
 
         emp_no = str(emp_no)

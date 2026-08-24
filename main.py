@@ -57,6 +57,11 @@ async def upload(file: UploadFile = File(...), user: str = Depends(auth.require_
         tmp_path = tmp.name
     try:
         summary = ingest_file(tmp_path, file.filename)
+    except ValueError as e:
+        # Raised by ingest.py when the spreadsheet is missing columns it
+        # needs (e.g. a differently-shaped export) -- surface this as a
+        # clear 400 with the actual reason, instead of a generic 500.
+        raise HTTPException(400, str(e))
     finally:
         os.unlink(tmp_path)
     return summary
