@@ -172,13 +172,16 @@ def _page_decorations(canvas, doc):
     _footer(canvas, doc)
 
 
-def generate_department_report(dept: str, days: int, emps: list[dict]) -> bytes:
+def generate_department_report(dept: str, days: int, emps: list[dict], company: str | None = None) -> bytes:
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=34 * mm, bottomMargin=18 * mm,
                              leftMargin=20 * mm, rightMargin=20 * mm)
     generated = datetime.datetime.now().strftime("%d %b %Y, %H:%M")
+    # Company prefix disambiguates a department name that isn't guaranteed
+    # unique across companies (e.g. two companies both having "Finance").
+    title = f"Attendance Report — {company} · {dept}" if company else f"Attendance Report — {dept}"
     flow = _header_flow(
-        f"Attendance Report — {dept}",
+        title,
         f"Last {days} days · Generated {generated}",
     )
 

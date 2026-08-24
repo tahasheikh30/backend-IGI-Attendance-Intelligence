@@ -175,8 +175,12 @@ def list_departments(company: str | None = None, user: str = Depends(auth.requir
 
 
 @app.get("/api/departments/{dept}")
-def department_detail(dept: str, days: int = 30, user: str = Depends(auth.require_auth)):
-    emps = ac.score_anomalies(ac.employee_rows(days, dept))
+def department_detail(dept: str, days: int = 30, company: str | None = None, user: str = Depends(auth.require_auth)):
+    # company is optional so old links without it still work, but when a
+    # company IS selected (dept names aren't guaranteed unique across
+    # companies) this keeps the drill-down scoped to that company instead
+    # of silently pooling in a same-named department from another company.
+    emps = ac.score_anomalies(ac.employee_rows(days, dept, company))
     if not emps:
         raise HTTPException(404, f"No data for department '{dept}' in this window")
     n = len(emps)
@@ -191,16 +195,16 @@ def department_detail(dept: str, days: int = 30, user: str = Depends(auth.requir
         "shortShiftTotal": sum(e["shortShift"] for e in emps),
         "lateWithOtTotal": sum(e["lateWithOt"] for e in emps),
     }
-    return {"dept": dept, "kpis": kpis, "employees": emps, "windowDays": days}
+    return {"dept": dept, "company": company, "kpis": kpis, "employees": emps, "windowDays": days}
 
 
 @app.get("/api/departments/{dept}/report")
-def department_report(dept: str, days: int = 30, user: str = Depends(auth.require_auth)):
-    emps = ac.score_anomalies(ac.employee_rows(days, dept))
+def department_report(dept: str, days: int = 30, company: str | None = None, user: str = Depends(auth.require_auth)):
+    emps = ac.score_anomalies(ac.employee_rows(days, dept, company))
     if not emps:
         raise HTTPException(404, f"No data for department '{dept}' in this window")
-    pdf_bytes = reports.generate_department_report(dept, days, emps)
-    safe_name = "".join(c if c.isalnum() else "_" for c in dept)
+    pdf_bytes = reports.generate_department_report(dept, days, emps, company=company)
+    safe_name = "".join(c if c.isalnum() else "_" for c in (f"{company}_{dept}" if company else dept))
     return Response(
         content=pdf_bytes, media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{safe_name}_attendance_report.pdf"'},
