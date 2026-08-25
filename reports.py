@@ -46,6 +46,16 @@ STYLE_SUB = ParagraphStyle("ReportSub", parent=styles["Normal"], fontSize=10, te
 STYLE_H2 = ParagraphStyle("H2", parent=styles["Heading2"], fontSize=12.5, textColor=ACCENT_DARK, spaceBefore=16, spaceAfter=6)
 STYLE_BODY = ParagraphStyle("Body", parent=styles["Normal"], fontSize=9.5, textColor=colors.HexColor("#22221F"), leading=13)
 STYLE_NOTE = ParagraphStyle("Note", parent=styles["Normal"], fontSize=8, textColor=MUTED, leading=11)
+# Table header cells: plain strings never wrap inside a Table, so a header
+# label longer than its column (e.g. "Late % (days)") just overflows into
+# the next column instead of breaking onto a second line. Wrapping these
+# in a Paragraph makes long headers wrap cleanly within their own column.
+STYLE_TABLE_HEADER = ParagraphStyle("TableHeader", parent=styles["Normal"], fontSize=8, leading=9.5,
+                                     textColor=colors.white, fontName="Helvetica-Bold")
+
+
+def _header_row(labels):
+    return [Paragraph(l, STYLE_TABLE_HEADER) for l in labels]
 
 
 def _header_flow(title, subtitle):
@@ -70,7 +80,7 @@ def _kpi_table(pairs):
 
 def _employee_table(emps, limit=None):
     header = ["Name", "Dept", "Late % (days)", "Early % (days)", "Late hrs", "Missing (days)", "Status"]
-    rows = [header]
+    rows = [_header_row(header)]
     shown = emps[:limit] if limit else emps
     for e in shown:
         status = "Punctual" if e.get("punctual") else ("Flagged" if e.get("flagged") else "")
@@ -78,12 +88,12 @@ def _employee_table(emps, limit=None):
             e["name"], e["dept"], f'{e["latePct"]}%', f'{e["earlyPct"]}%',
             f'{e["otHours"]}h', str(e["missing"]), status,
         ])
-    t = Table(rows, repeatRows=1, colWidths=[95, 85, 42, 42, 42, 45, 48])
+    t = Table(rows, repeatRows=1, colWidths=[92, 78, 58, 58, 48, 58, 50])
     style = [
         ("BACKGROUND", (0, 0), (-1, 0), ACCENT),
         ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-        ("FONTSIZE", (0, 0), (-1, -1), 8),
-        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 1), (-1, -1), 8),
+        ("VALIGN", (0, 0), (-1, 0), "MIDDLE"),
         ("GRID", (0, 0), (-1, -1), 0.5, BORDER),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ("TOPPADDING", (0, 0), (-1, -1), 4),
@@ -253,7 +263,7 @@ def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], day
         ))
         flow.append(Spacer(1, 6))
         wk_header = ["Week starting", "Days present", "Total hours", "Avg hours / day"]
-        wk_rows = [wk_header] + [
+        wk_rows = [_header_row(wk_header)] + [
             [w["weekStart"], str(w["daysPresent"]), f'{w["totalHours"]}h', f'{w["avgHoursPerDay"]}h']
             for w in weekly_hours
         ]
@@ -276,7 +286,7 @@ def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], day
     for d in daily_rows:
         counts[d["code"]] = counts.get(d["code"], 0) + 1
     flow.append(Paragraph("Attendance composition", STYLE_H2))
-    mix_rows = [["Type", "Days"]] + [[CODE_LABELS.get(c, c), str(n)] for c, n in sorted(counts.items(), key=lambda x: -x[1])]
+    mix_rows = [_header_row(["Type", "Days"])] + [[CODE_LABELS.get(c, c), str(n)] for c, n in sorted(counts.items(), key=lambda x: -x[1])]
     mix_table = Table(mix_rows, colWidths=[120, 60])
     mix_table.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), ACCENT),
@@ -304,7 +314,7 @@ def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], day
     flow.append(Spacer(1, 6))
     if exceptions:
         header = ["Date", "Day", "Type", "Time in", "Time out", "Late (min)"]
-        rows = [header]
+        rows = [_header_row(header)]
         for d in exceptions[:120]:
             rows.append([d["date"], (d.get("day_name") or "")[:3], CODE_LABELS.get(d["code"], d["code"]),
                          d.get("time_in") or "—", d.get("time_out") or "—", str(d["late_min"] or 0)])
