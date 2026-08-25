@@ -133,6 +133,7 @@ def overview(days: int = 30, company: str | None = None, user: str = Depends(aut
         "totalMissing": sum(e["missing"] for e in emps),
         "flagged": sum(1 for e in emps if e["flagged"]),
         "punctual": sum(1 for e in emps if e["punctual"]),
+        "totalEarly": sum(e["early"] for e in emps),
         "shortShiftTotal": sum(e["shortShift"] for e in emps),
         "lateWithOtTotal": sum(e["lateWithOt"] for e in emps),
     }
@@ -219,7 +220,7 @@ def employee_detail(emp_no: str, days: int = 365, user: str = Depends(auth.requi
         if not emp:
             raise HTTPException(404, "Employee not found")
         daily = conn.execute(
-            "SELECT date, day_name, shift, time_in, time_out, late_min, ot_min, code, remarks "
+            "SELECT date, day_name, shift, time_in, time_out, late_min, early_min, ot_min, code, remarks "
             "FROM attendance WHERE emp_no = %s AND date >= %s ORDER BY date", (emp_no, cutoff)
         ).fetchall()
 
@@ -244,7 +245,7 @@ def employee_report(emp_no: str, days: int = 365, user: str = Depends(auth.requi
             raise HTTPException(404, "Employee not found")
         cutoff = ac.cutoff(days)
         daily = conn.execute(
-            "SELECT date, day_name, shift, time_in, time_out, late_min, ot_min, code, remarks "
+            "SELECT date, day_name, shift, time_in, time_out, late_min, early_min, ot_min, code, remarks "
             "FROM attendance WHERE emp_no = %s AND date >= %s ORDER BY date", (emp_no, cutoff)
         ).fetchall()
 

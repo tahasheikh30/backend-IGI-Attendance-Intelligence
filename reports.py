@@ -313,12 +313,13 @@ def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], day
     flow.append(Paragraph("Late arrivals, early departures, and missing punches only — normal days are excluded for brevity.", STYLE_NOTE))
     flow.append(Spacer(1, 6))
     if exceptions:
-        header = ["Date", "Day", "Type", "Time in", "Time out", "Late (min)"]
+        header = ["Date", "Day", "Type", "Time in", "Time out", "Late (min)", "Early (min)"]
         rows = [_header_row(header)]
         for d in exceptions[:120]:
             rows.append([d["date"], (d.get("day_name") or "")[:3], CODE_LABELS.get(d["code"], d["code"]),
-                         d.get("time_in") or "—", d.get("time_out") or "—", str(d["late_min"] or 0)])
-        t = Table(rows, repeatRows=1, colWidths=[65, 35, 75, 60, 60, 60])
+                         d.get("time_in") or "—", d.get("time_out") or "—",
+                         str(d["late_min"] or 0), str(d.get("early_min") or 0)])
+        t = Table(rows, repeatRows=1, colWidths=[58, 28, 62, 52, 52, 52, 52])
         style = [
             ("BACKGROUND", (0, 0), (-1, 0), ACCENT),
             ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
