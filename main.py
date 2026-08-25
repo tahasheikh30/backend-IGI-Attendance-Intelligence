@@ -371,7 +371,7 @@ def analytics(days: int = 90, dept: str | None = None, user: str = Depends(auth.
             "dept": d["dept"],
             "Late %": round(100 * d["late"] / sched, 1),
             "Early leave %": round(100 * d["early"] / sched, 1),
-            "Overtime %": round(100 * d["otDays"] / sched, 1),
+            "Late hours %": round(100 * d["otDays"] / sched, 1),
             "Anomaly %": round(100 * d["missing"] / sched, 1),
         })
 

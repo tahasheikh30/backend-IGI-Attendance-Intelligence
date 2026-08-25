@@ -57,8 +57,9 @@ def _header_flow(title, subtitle):
 
 
 def _kpi_table(pairs):
-    """pairs: list of (label, value) tuples rendered as a clean 2-col grid."""
-    rows = [[Paragraph(f"<b>{v}</b>", STYLE_BODY), Paragraph(l, STYLE_NOTE)] for l, v in pairs]
+    """pairs: list of (label, value) tuples rendered as a clean 2-col grid,
+    label first then the bold value."""
+    rows = [[Paragraph(l, STYLE_NOTE), Paragraph(f"<b>{v}</b>", STYLE_BODY)] for l, v in pairs]
     t = Table(rows, colWidths=[None, None])
     t.setStyle(TableStyle([
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
@@ -68,7 +69,7 @@ def _kpi_table(pairs):
 
 
 def _employee_table(emps, limit=None):
-    header = ["Name", "Dept", "Late % (days)", "Early % (days)", "OT (hrs)", "Missing (days)", "Status"]
+    header = ["Name", "Dept", "Late % (days)", "Early % (days)", "Late hrs", "Missing (days)", "Status"]
     rows = [header]
     shown = emps[:limit] if limit else emps
     for e in shown:
@@ -190,7 +191,7 @@ def generate_department_report(dept: str, days: int, emps: list[dict], company: 
         ("Employees (headcount)", n),
         ("Average late rate (% of scheduled days)", f'{round(sum(e["latePct"] for e in emps) / n, 1)}%'),
         ("Average early-leave rate (% of scheduled days)", f'{round(sum(e["earlyPct"] for e in emps) / n, 1)}%'),
-        ("Average overtime (hours)", f'{round(sum(e["otHours"] for e in emps) / n, 1)}h'),
+        ("Average late hours (hours)", f'{round(sum(e["otHours"] for e in emps) / n, 1)}h'),
         ("Missing punches (days, total)", sum(e["missing"] for e in emps)),
         ("Short shifts (days, late + left early)", sum(e.get("shortShift", 0) for e in emps)),
         ("Flagged as not punctual (employees)", sum(1 for e in emps if e.get("flagged"))),
@@ -234,10 +235,10 @@ def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], day
     kpis = [
         ("Late (% of scheduled days)", f'{stats["latePct"]}% ({stats["late"]} of {stats["scheduled"]} days, avg {stats["avgLateMin"]}m late)'),
         ("Early leave (% of scheduled days)", f'{stats["earlyPct"]}% ({stats["early"]} days)'),
-        ("Overtime (hours)", f'{stats["otHours"]}h across {stats["otDays"]} days'),
+        ("Late hours (hours)", f'{stats["otHours"]}h across {stats["otDays"]} days'),
         ("Missing punches (days)", stats["missing"]),
         ("Short shifts (days, late + left early)", stats.get("shortShift", 0)),
-        ("Late but stayed for overtime (days)", stats.get("lateWithOt", 0)),
+        ("Late but stayed for late hours (days)", stats.get("lateWithOt", 0)),
         ("Status", "Punctual" if stats.get("punctual") else
                    ("Flagged — not punctual" if stats.get("flagged") else "Within normal range")),
     ]
