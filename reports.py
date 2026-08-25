@@ -22,7 +22,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.platypus import (
-    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle,
+    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, KeepTogether,
 )
 from reportlab.graphics.shapes import Drawing
 from reportlab.graphics.charts.barcharts import VerticalBarChart
@@ -258,11 +258,13 @@ def generate_department_report(dept: str, days: int, emps: list[dict], company: 
     flow.append(_kpi_table(kpis))
 
     top = sorted(emps, key=lambda e: -e["latePct"])[:12]
-    flow.append(Paragraph("Late rate - highest 12 employees", STYLE_H2))
-    flow.append(_bar_chart(
-        [e["name"].split()[0] + " " + (e["name"].split()[-1][:1] + "." if len(e["name"].split()) > 1 else "") for e in top],
-        [e["latePct"] for e in top],
-    ))
+    flow.append(KeepTogether([
+        Paragraph("Late rate - highest 12 employees", STYLE_H2),
+        _bar_chart(
+            [e["name"].split()[0] + " " + (e["name"].split()[-1][:1] + "." if len(e["name"].split()) > 1 else "") for e in top],
+            [e["latePct"] for e in top],
+        ),
+    ]))
 
     flow.append(Paragraph(f"All employees ({n})", STYLE_H2))
     flow.append(Paragraph("Sorted by anomaly score - deviation from department norms plus missing punches.", STYLE_NOTE))
@@ -333,7 +335,6 @@ def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], day
     counts = {}
     for d in daily_rows:
         counts[d["code"]] = counts.get(d["code"], 0) + 1
-    flow.append(Paragraph("Attendance composition", STYLE_H2))
     mix_rows = [_header_row(["Type", "Days"])] + [[CODE_LABELS.get(c, c), str(n)] for c, n in sorted(counts.items(), key=lambda x: -x[1])]
     mix_table = Table(mix_rows, colWidths=[120, 60])
     mix_table.setStyle(TableStyle([
@@ -344,17 +345,23 @@ def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], day
         ("TOPPADDING", (0, 0), (-1, -1), 4),
         ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
     ]))
-    flow.append(mix_table)
+    flow.append(KeepTogether([Paragraph("Attendance composition", STYLE_H2), mix_table]))
 
     trend_rows = [d for d in daily_rows if d["code"] not in ("R", "H")]
     step = max(1, len(trend_rows) // 26)
     sampled = trend_rows[::step]
     if sampled:
-        flow.append(Paragraph("Late minutes over time", STYLE_H2))
-        flow.append(_line_chart(
-            [d["date"][5:] for d in sampled],
-            [("Late (min)", [d["late_min"] or 0 for d in sampled], DANGER)],
-        ))
+        # KeepTogether so ReportLab never splits the heading onto one page
+        # and the chart onto the next -- without it, a heading that lands
+        # near the bottom of a page gets orphaned there while the chart
+        # (a single large flowable) moves to the next page on its own.
+        flow.append(KeepTogether([
+            Paragraph("Late minutes over time", STYLE_H2),
+            _line_chart(
+                [d["date"][5:] for d in sampled],
+                [("Late (min)", [d["late_min"] or 0 for d in sampled], DANGER)],
+            ),
+        ]))
 
     flow.append(Paragraph(f"Daily attendance log ({len(daily_rows)} days)", STYLE_H2))
     flow.append(Paragraph(
