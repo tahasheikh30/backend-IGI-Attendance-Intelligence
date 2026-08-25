@@ -81,6 +81,57 @@ def employee_rows(days: int, dept: str | None = None, company: str | None = None
     return out
 
 
+# Per-employee, per-ISO-week total time spent in office, derived from
+# time_in/time_out on each day actually worked (excludes rest days,
+# holidays, leave, and missing punches -- there's no in/out to measure on
+# those). A day whose time_out clock value is earlier than time_in is
+# treated as spanning midnight (+24h) rather than as negative hours.
+WEEKLY_HOURS_SQL = """
+    SELECT
+        to_char(a.date::date, 'IYYY-IW') AS wk,
+        MIN(a.date::date) AS week_start,
+        MAX(a.date::date) AS week_end,
+        COUNT(*) AS days_present,
+        SUM(
+            EXTRACT(EPOCH FROM (
+                CASE WHEN a.time_out::time < a.time_in::time
+                     THEN a.time_out::time + INTERVAL '24 hours'
+                     ELSE a.time_out::time END
+                - a.time_in::time
+            )) / 3600.0
+        ) AS total_hours
+    FROM attendance a
+    WHERE a.emp_no = %s AND a.date >= %s
+      AND a.code NOT IN ('R', 'H', 'V', 'M')
+      AND a.time_in IS NOT NULL AND a.time_out IS NOT NULL
+    GROUP BY wk
+    ORDER BY wk
+"""
+
+
+def employee_weekly_hours(emp_no: str, days: int):
+    """Returns one row per ISO week the employee has clocked in/out data
+    for, most recent last: {weekStart, weekEnd, daysPresent, totalHours,
+    avgHoursPerDay}. Used both by the employee drawer and the employee
+    PDF report so they always show the same numbers."""
+    cut = cutoff(days)
+    with get_conn() as conn:
+        rows = conn.execute(WEEKLY_HOURS_SQL, (emp_no, cut)).fetchall()
+
+    out = []
+    for r in rows:
+        total_hours = round(float(r["total_hours"] or 0), 1)
+        days_present = r["days_present"] or 0
+        out.append({
+            "weekStart": r["week_start"].isoformat(),
+            "weekEnd": r["week_end"].isoformat(),
+            "daysPresent": days_present,
+            "totalHours": total_hours,
+            "avgHoursPerDay": round(total_hours / days_present, 1) if days_present else 0.0,
+        })
+    return out
+
+
 def score_anomalies(emps):
     if not emps:
         return emps

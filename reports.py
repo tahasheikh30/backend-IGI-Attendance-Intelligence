@@ -68,7 +68,7 @@ def _kpi_table(pairs):
 
 
 def _employee_table(emps, limit=None):
-    header = ["Name", "Dept", "Late %", "Early %", "OT hrs", "Missing", "Status"]
+    header = ["Name", "Dept", "Late % (days)", "Early % (days)", "OT (hrs)", "Missing (days)", "Status"]
     rows = [header]
     shown = emps[:limit] if limit else emps
     for e in shown:
@@ -187,14 +187,14 @@ def generate_department_report(dept: str, days: int, emps: list[dict], company: 
 
     n = len(emps) or 1
     kpis = [
-        ("Employees", n),
-        ("Average late rate", f'{round(sum(e["latePct"] for e in emps) / n, 1)}%'),
-        ("Average early-leave rate", f'{round(sum(e["earlyPct"] for e in emps) / n, 1)}%'),
-        ("Average overtime", f'{round(sum(e["otHours"] for e in emps) / n, 1)}h'),
-        ("Missing punches (total)", sum(e["missing"] for e in emps)),
-        ("Short shifts (late + left early)", sum(e.get("shortShift", 0) for e in emps)),
-        ("Flagged as not punctual", sum(1 for e in emps if e.get("flagged"))),
-        ("Punctual employees", sum(1 for e in emps if e.get("punctual"))),
+        ("Employees (headcount)", n),
+        ("Average late rate (% of scheduled days)", f'{round(sum(e["latePct"] for e in emps) / n, 1)}%'),
+        ("Average early-leave rate (% of scheduled days)", f'{round(sum(e["earlyPct"] for e in emps) / n, 1)}%'),
+        ("Average overtime (hours)", f'{round(sum(e["otHours"] for e in emps) / n, 1)}h'),
+        ("Missing punches (days, total)", sum(e["missing"] for e in emps)),
+        ("Short shifts (days, late + left early)", sum(e.get("shortShift", 0) for e in emps)),
+        ("Flagged as not punctual (employees)", sum(1 for e in emps if e.get("flagged"))),
+        ("Punctual employees (headcount)", sum(1 for e in emps if e.get("punctual"))),
     ]
     flow.append(_kpi_table(kpis))
 
@@ -220,7 +220,8 @@ CODE_LABELS = {
 }
 
 
-def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], days: int) -> bytes:
+def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], days: int,
+                              weekly_hours: list[dict] | None = None) -> bytes:
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=34 * mm, bottomMargin=18 * mm,
                              leftMargin=20 * mm, rightMargin=20 * mm)
@@ -231,16 +232,44 @@ def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], day
     )
 
     kpis = [
-        ("Late", f'{stats["latePct"]}% ({stats["late"]} of {stats["scheduled"]} days, avg {stats["avgLateMin"]}m)'),
-        ("Early leave", f'{stats["earlyPct"]}% ({stats["early"]} days)'),
-        ("Overtime", f'{stats["otHours"]}h across {stats["otDays"]} days'),
-        ("Missing punches", stats["missing"]),
-        ("Short shifts (late + left early)", stats.get("shortShift", 0)),
-        ("Late but stayed for overtime", stats.get("lateWithOt", 0)),
+        ("Late (% of scheduled days)", f'{stats["latePct"]}% ({stats["late"]} of {stats["scheduled"]} days, avg {stats["avgLateMin"]}m late)'),
+        ("Early leave (% of scheduled days)", f'{stats["earlyPct"]}% ({stats["early"]} days)'),
+        ("Overtime (hours)", f'{stats["otHours"]}h across {stats["otDays"]} days'),
+        ("Missing punches (days)", stats["missing"]),
+        ("Short shifts (days, late + left early)", stats.get("shortShift", 0)),
+        ("Late but stayed for overtime (days)", stats.get("lateWithOt", 0)),
         ("Status", "Punctual" if stats.get("punctual") else
                    ("Flagged — not punctual" if stats.get("flagged") else "Within normal range")),
     ]
     flow.append(_kpi_table(kpis))
+
+    if weekly_hours:
+        flow.append(Paragraph("Time spent in office, by week", STYLE_H2))
+        flow.append(Paragraph(
+            "Total hours between clock-in and clock-out on days actually worked "
+            "(rest days, holidays, leave, and missing punches excluded). All figures in hours.",
+            STYLE_NOTE,
+        ))
+        flow.append(Spacer(1, 6))
+        wk_header = ["Week starting", "Days present", "Total hours", "Avg hours / day"]
+        wk_rows = [wk_header] + [
+            [w["weekStart"], str(w["daysPresent"]), f'{w["totalHours"]}h', f'{w["avgHoursPerDay"]}h']
+            for w in weekly_hours
+        ]
+        wk_table = Table(wk_rows, repeatRows=1, colWidths=[110, 90, 90, 100])
+        wk_style = [
+            ("BACKGROUND", (0, 0), (-1, 0), ACCENT),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTSIZE", (0, 0), (-1, -1), 8.5),
+            ("GRID", (0, 0), (-1, -1), 0.5, BORDER),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ]
+        for i in range(1, len(wk_rows)):
+            if i % 2 == 0:
+                wk_style.append(("BACKGROUND", (0, i), (-1, i), ROW_ALT))
+        wk_table.setStyle(TableStyle(wk_style))
+        flow.append(wk_table)
 
     counts = {}
     for d in daily_rows:

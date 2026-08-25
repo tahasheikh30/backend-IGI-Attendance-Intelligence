@@ -225,12 +225,14 @@ def employee_detail(emp_no: str, days: int = 365, user: str = Depends(auth.requi
 
     stats_row = ac.score_anomalies(ac.employee_rows(days, emp["dept"]))
     my_stats = next((e for e in stats_row if e["empNo"] == emp_no), None)
+    weekly_hours = ac.employee_weekly_hours(emp_no, days)
 
     return {
         "empNo": emp_no, "name": emp["name"], "dept": emp["dept"], "grade": emp["grade"],
         "status": emp["status"],
         "stats": my_stats,
         "days": [dict(d) for d in daily],
+        "weeklyHours": weekly_hours,
     }
 
 
@@ -250,8 +252,9 @@ def employee_report(emp_no: str, days: int = 365, user: str = Depends(auth.requi
     my_stats = next((e for e in stats_row if e["empNo"] == emp_no), None)
     if not my_stats:
         raise HTTPException(404, "No attendance data for this employee in this window")
+    weekly_hours = ac.employee_weekly_hours(emp_no, days)
 
-    pdf_bytes = reports.generate_employee_report(dict(emp), my_stats, [dict(d) for d in daily], days)
+    pdf_bytes = reports.generate_employee_report(dict(emp), my_stats, [dict(d) for d in daily], days, weekly_hours)
     safe_name = "".join(c if c.isalnum() else "_" for c in emp["name"])
     return Response(
         content=pdf_bytes, media_type="application/pdf",
