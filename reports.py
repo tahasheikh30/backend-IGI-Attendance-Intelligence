@@ -37,6 +37,14 @@ MUTED = colors.HexColor("#6E7480")
 BORDER = colors.HexColor("#DCE3EC")
 ROW_ALT = colors.HexColor("#F5F7FA")
 
+# Row-highlight colors for the daily attendance log. A day can be late,
+# early, both (short shift), or neither -- checked in that priority order
+# by _row_highlight() below.
+LATE_BG = colors.HexColor("#FBD7D3")          # red - late arrival
+EARLY_BG = colors.HexColor("#FFF1B8")         # yellow - left early
+SHORT_SHIFT_BG = colors.HexColor("#FBE2BE")   # orange - late AND left early
+MISSING_BG = colors.HexColor("#E5DFF0")       # light purple - missing punch
+
 LOGO_PATH = os.path.join(os.path.dirname(__file__), "assets", "igi-logo.png")
 LOGO_SIZE = 26 * mm  # square logo, drawn centered near the top of every page
 
@@ -56,6 +64,46 @@ STYLE_TABLE_HEADER = ParagraphStyle("TableHeader", parent=styles["Normal"], font
 
 def _header_row(labels):
     return [Paragraph(l, STYLE_TABLE_HEADER) for l in labels]
+
+
+def _row_highlight(d):
+    """Background color for one day in the attendance log, or None for a
+    normal day. Checked by early_min/late_min directly rather than the
+    day's primary `code` -- a day that's both late and early only ever
+    gets code='L' (late takes precedence in ingest.py), which would
+    otherwise hide the early departure from highlighting here. Priority:
+    short shift (late AND early) > late only > early only > missing punch.
+    """
+    late = (d.get("late_min") or 0) > 0
+    early = (d.get("early_min") or 0) > 0
+    if late and early:
+        return SHORT_SHIFT_BG
+    if late:
+        return LATE_BG
+    if early:
+        return EARLY_BG
+    if d.get("code") == "M":
+        return MISSING_BG
+    return None
+
+
+def _log_legend():
+    data = [["", "Late", "", "Early leave", "", "Short shift", "", "Missing punch"]]
+    t = Table(data, colWidths=[10, 42, 10, 68, 10, 68, 10, 82])
+    t.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (0, 0), LATE_BG),
+        ("BACKGROUND", (2, 0), (2, 0), EARLY_BG),
+        ("BACKGROUND", (4, 0), (4, 0), SHORT_SHIFT_BG),
+        ("BACKGROUND", (6, 0), (6, 0), MISSING_BG),
+        ("GRID", (0, 0), (0, 0), 0.5, BORDER),
+        ("GRID", (2, 0), (2, 0), 0.5, BORDER),
+        ("GRID", (4, 0), (4, 0), 0.5, BORDER),
+        ("GRID", (6, 0), (6, 0), 0.5, BORDER),
+        ("FONTSIZE", (0, 0), (-1, -1), 8),
+        ("TEXTCOLOR", (0, 0), (-1, -1), MUTED),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+    return t
 
 
 def _header_flow(title, subtitle):
@@ -308,14 +356,21 @@ def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], day
             [("Late (min)", [d["late_min"] or 0 for d in sampled], DANGER)],
         ))
 
-    exceptions = [d for d in daily_rows if d["code"] in ("L", "E", "M")]
-    flow.append(Paragraph(f"Exception log ({len(exceptions)} days)", STYLE_H2))
-    flow.append(Paragraph("Late arrivals, early departures, and missing punches only - normal days are excluded for brevity.", STYLE_NOTE))
+    flow.append(Paragraph(f"Daily attendance log ({len(daily_rows)} days)", STYLE_H2))
+    flow.append(Paragraph(
+        "Every day in the period, with problem days highlighted: late arrival "
+        "in red, left early in yellow (even on days the employee otherwise "
+        "arrived on time), short shift (late AND left early the same day) in "
+        "orange, and missing punch in purple.",
+        STYLE_NOTE,
+    ))
+    flow.append(Spacer(1, 4))
+    flow.append(_log_legend())
     flow.append(Spacer(1, 6))
-    if exceptions:
+    if daily_rows:
         header = ["Date", "Day", "Type", "Time in", "Time out", "Late (min)", "Early (min)"]
         rows = [_header_row(header)]
-        for d in exceptions[:120]:
+        for d in daily_rows:
             rows.append([d["date"], (d.get("day_name") or "")[:3], CODE_LABELS.get(d["code"], d["code"]),
                          d.get("time_in") or "—", d.get("time_out") or "—",
                          str(d["late_min"] or 0), str(d.get("early_min") or 0)])
@@ -328,16 +383,16 @@ def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], day
             ("TOPPADDING", (0, 0), (-1, -1), 3),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
         ]
-        for i in range(1, len(rows)):
-            if i % 2 == 0:
+        for i, d in enumerate(daily_rows, start=1):
+            bg = _row_highlight(d)
+            if bg:
+                style.append(("BACKGROUND", (0, i), (-1, i), bg))
+            elif i % 2 == 0:
                 style.append(("BACKGROUND", (0, i), (-1, i), ROW_ALT))
         t.setStyle(TableStyle(style))
         flow.append(t)
-        if len(exceptions) > 120:
-            flow.append(Spacer(1, 4))
-            flow.append(Paragraph(f"Showing the first 120 of {len(exceptions)} exception days.", STYLE_NOTE))
     else:
-        flow.append(Paragraph("No late, early-leave, or missing-punch days in this period.", STYLE_BODY))
+        flow.append(Paragraph("No attendance data in this period.", STYLE_BODY))
 
     doc.build(flow, onFirstPage=_page_decorations, onLaterPages=_page_decorations)
     return buf.getvalue()
