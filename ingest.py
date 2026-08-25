@@ -21,9 +21,9 @@ system flags "Late" the instant someone is one minute past their exact
 shift start, with no grace period, which doesn't reflect how the company
 actually wants this treated:
 
-  - LATE_GRACE_TIME (09:30): arriving at or before this time is on-time,
+  - LATE_GRACE_TIME (09:15): arriving at or before this time is on-time,
     even if the person's own shift technically starts earlier (e.g. 09:00).
-    A person is only marked late if they clock in AFTER 09:30.
+    A person is only marked late if they clock in AFTER 09:15.
   - OFFICIAL_END_TIME (17:30): leaving at or after this time is a full day,
     even if the person's own shift technically ends earlier. Leaving
     BEFORE 17:30 counts as an early departure.
@@ -55,7 +55,7 @@ from openpyxl import load_workbook
 from psycopg2.extras import execute_values
 from db import get_conn
 
-LATE_GRACE_TIME = datetime.time(9, 30)
+LATE_GRACE_TIME = datetime.time(9, 15)
 OFFICIAL_END_TIME = datetime.time(17, 30)
 EARLY_BIRD_TIME = datetime.time(9, 10)
 EARLY_BIRD_FLEX_LEAVE_TIME = datetime.time(17, 15)

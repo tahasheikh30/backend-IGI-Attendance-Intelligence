@@ -263,10 +263,20 @@ def employee_report(emp_no: str, days: int = 365, user: str = Depends(auth.requi
 
 
 @app.get("/api/analytics")
-def analytics(days: int = 90, dept: str | None = None, user: str = Depends(auth.require_auth)):
+def analytics(days: int = 90, dept: str | None = None, company: str | None = None, user: str = Depends(auth.require_auth)):
     cutoff = ac.cutoff(days)
-    dept_clause = "AND e.dept = %s" if dept else ""
-    base_params = (cutoff, dept) if dept else (cutoff,)
+    # Built up rather than a single fixed clause, since dept and company
+    # filters are independent -- either, both, or neither may be present.
+    filters = []
+    base_params = [cutoff]
+    if dept:
+        filters.append("AND e.dept = %s")
+        base_params.append(dept)
+    if company:
+        filters.append("AND e.company = %s")
+        base_params.append(company)
+    filter_clause = " ".join(filters)
+    base_params = tuple(base_params)
 
     with get_conn() as conn:
         weekly = conn.execute(f"""
@@ -277,7 +287,7 @@ def analytics(days: int = 90, dept: str | None = None, user: str = Depends(auth.
                 SUM(CASE WHEN a.code='M' THEN 1 ELSE 0 END) AS missing,
                 SUM(a.ot_min) AS ot_min_total
             FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
-            WHERE a.date >= %s {dept_clause}
+            WHERE a.date >= %s {filter_clause}
             GROUP BY wk ORDER BY wk
         """, base_params).fetchall()
 
@@ -287,13 +297,13 @@ def analytics(days: int = 90, dept: str | None = None, user: str = Depends(auth.
                 SUM(CASE WHEN a.code='L' THEN 1 ELSE 0 END) AS late,
                 SUM(CASE WHEN a.code='E' THEN 1 ELSE 0 END) AS early
             FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
-            WHERE a.date >= %s {dept_clause} AND a.day_name IS NOT NULL
+            WHERE a.date >= %s {filter_clause} AND a.day_name IS NOT NULL
             GROUP BY a.day_name
         """, base_params).fetchall()
 
         late_dist = conn.execute(f"""
             SELECT a.late_min FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
-            WHERE a.date >= %s {dept_clause} AND a.code = 'L'
+            WHERE a.date >= %s {filter_clause} AND a.code = 'L'
         """, base_params).fetchall()
 
         daily = conn.execute(f"""
@@ -301,7 +311,7 @@ def analytics(days: int = 90, dept: str | None = None, user: str = Depends(auth.
                 SUM(CASE WHEN a.code NOT IN ('R','H') THEN 1 ELSE 0 END) AS scheduled,
                 SUM(CASE WHEN a.code='L' THEN 1 ELSE 0 END) AS late
             FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
-            WHERE a.date >= %s {dept_clause}
+            WHERE a.date >= %s {filter_clause}
             GROUP BY a.date ORDER BY a.date
         """, base_params).fetchall()
 
@@ -353,7 +363,7 @@ def analytics(days: int = 90, dept: str | None = None, user: str = Depends(auth.
             "scheduled": sched,
         })
 
-    all_emps = ac.employee_rows(days)
+    all_emps = ac.employee_rows(days, dept, company)
     dept_group = {}
     for e in all_emps:
         d = dept_group.setdefault(e["dept"], {"dept": e["dept"], "employees": 0, "late": 0, "early": 0,
@@ -381,6 +391,7 @@ def analytics(days: int = 90, dept: str | None = None, user: str = Depends(auth.
 
     return {
         "windowDays": days,
+        "company": company,
         "weeklyTrend": weekly_trend,
         "dayOfWeek": day_of_week,
         "lateDistribution": late_distribution,
