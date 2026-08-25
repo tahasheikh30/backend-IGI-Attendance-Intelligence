@@ -10,7 +10,7 @@ default (365 = one year) -- rows older than that are not deleted, just
 excluded from the default analytics window, so nothing is silently lost.
 
 Connects via DATABASE_URL (the standard env var name Railway, Render,
-Heroku, and most Postgres hosts use) — see the README's Deployment
+Heroku, and most Postgres hosts use) - see the README's Deployment
 section for how to get one and set it up locally.
 """
 

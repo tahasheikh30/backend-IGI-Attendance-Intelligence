@@ -1,10 +1,10 @@
 """
 Builds downloadable PDF reports with ReportLab (pure Python, no system
-dependencies like wkhtmltopdf/Cairo needed — just `pip install reportlab`).
+dependencies like wkhtmltopdf/Cairo needed - just `pip install reportlab`).
 
 The IGI logo lives in this backend's own assets/ folder (not reached
 across to the frontend repo) since backend and frontend are deployed as
-separate services/repos — see LOGO_PATH below. It's drawn directly on
+separate services/repos - see LOGO_PATH below. It's drawn directly on
 every page's canvas (not as a flowable), so it repeats identically on
 page 2, 3, etc. of multi-page reports, not just the first page.
 
@@ -156,7 +156,7 @@ def _footer(canvas, doc):
     canvas.saveState()
     canvas.setFont("Helvetica", 7.5)
     canvas.setFillColor(MUTED)
-    canvas.drawString(20 * mm, 12 * mm, "IGI Holdings — Attendance Intelligence · Part of Packages Group")
+    canvas.drawString(20 * mm, 12 * mm, "IGI Holdings - Attendance Intelligence · Part of Packages Group")
     canvas.drawRightString(190 * mm, 12 * mm, f"Page {doc.page}")
     canvas.restoreState()
 
@@ -190,7 +190,7 @@ def generate_department_report(dept: str, days: int, emps: list[dict], company: 
     generated = datetime.datetime.now().strftime("%d %b %Y, %H:%M")
     # Company prefix disambiguates a department name that isn't guaranteed
     # unique across companies (e.g. two companies both having "Finance").
-    title = f"Attendance Report — {company} · {dept}" if company else f"Attendance Report — {dept}"
+    title = f"Attendance Report - {company} · {dept}" if company else f"Attendance Report - {dept}"
     flow = _header_flow(
         title,
         f"Last {days} days · Generated {generated}",
@@ -210,14 +210,14 @@ def generate_department_report(dept: str, days: int, emps: list[dict], company: 
     flow.append(_kpi_table(kpis))
 
     top = sorted(emps, key=lambda e: -e["latePct"])[:12]
-    flow.append(Paragraph("Late rate — highest 12 employees", STYLE_H2))
+    flow.append(Paragraph("Late rate - highest 12 employees", STYLE_H2))
     flow.append(_bar_chart(
         [e["name"].split()[0] + " " + (e["name"].split()[-1][:1] + "." if len(e["name"].split()) > 1 else "") for e in top],
         [e["latePct"] for e in top],
     ))
 
     flow.append(Paragraph(f"All employees ({n})", STYLE_H2))
-    flow.append(Paragraph("Sorted by anomaly score — deviation from department norms plus missing punches.", STYLE_NOTE))
+    flow.append(Paragraph("Sorted by anomaly score - deviation from department norms plus missing punches.", STYLE_NOTE))
     flow.append(Spacer(1, 6))
     flow.append(_employee_table(emps))
 
@@ -238,7 +238,7 @@ def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], day
                              leftMargin=20 * mm, rightMargin=20 * mm)
     generated = datetime.datetime.now().strftime("%d %b %Y, %H:%M")
     flow = _header_flow(
-        f"Attendance Report — {emp['name']}",
+        f"Attendance Report - {emp['name']}",
         f"{emp['dept']} · {emp.get('grade') or '—'} · ID {emp['emp_no']} · Last {days} days · Generated {generated}",
     )
 
@@ -250,7 +250,7 @@ def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], day
         ("Short shifts (days, late + left early)", stats.get("shortShift", 0)),
         ("Late but stayed for late hours (days)", stats.get("lateWithOt", 0)),
         ("Status", "Punctual" if stats.get("punctual") else
-                   ("Flagged — not punctual" if stats.get("flagged") else "Within normal range")),
+                   ("Flagged - not punctual" if stats.get("flagged") else "Within normal range")),
     ]
     flow.append(_kpi_table(kpis))
 
@@ -310,7 +310,7 @@ def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], day
 
     exceptions = [d for d in daily_rows if d["code"] in ("L", "E", "M")]
     flow.append(Paragraph(f"Exception log ({len(exceptions)} days)", STYLE_H2))
-    flow.append(Paragraph("Late arrivals, early departures, and missing punches only — normal days are excluded for brevity.", STYLE_NOTE))
+    flow.append(Paragraph("Late arrivals, early departures, and missing punches only - normal days are excluded for brevity.", STYLE_NOTE))
     flow.append(Spacer(1, 6))
     if exceptions:
         header = ["Date", "Day", "Type", "Time in", "Time out", "Late (min)", "Early (min)"]
