@@ -15,7 +15,14 @@ EMP_AGG_SQL = """
         e.emp_no, e.name, e.dept, e.grade, e.company,
         SUM(CASE WHEN a.code NOT IN ('R','H') THEN 1 ELSE 0 END) AS scheduled,
         SUM(CASE WHEN a.code='L' THEN 1 ELSE 0 END) AS late,
-        SUM(CASE WHEN a.code='E' THEN 1 ELSE 0 END) AS early,
+        -- Early leaves are counted by early_min > 0, not by code='E'.
+        -- A day that is both late and early only ever gets code='L'
+        -- (late takes precedence in ingest.py's classification), so
+        -- counting by code alone silently drops every day someone was
+        -- both late AND left early -- which is most early departures
+        -- in practice, since the 09:15 grace period means a lot of
+        -- people who leave early are also marked late that day.
+        SUM(CASE WHEN a.early_min > 0 THEN 1 ELSE 0 END) AS early,
         SUM(CASE WHEN a.code='M' THEN 1 ELSE 0 END) AS missing,
         SUM(a.ot_min) AS ot_min_total,
         SUM(CASE WHEN a.ot_min > 0 THEN 1 ELSE 0 END) AS ot_days,

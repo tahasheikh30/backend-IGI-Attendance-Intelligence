@@ -284,7 +284,9 @@ def analytics(days: int = 90, dept: str | None = None, company: str | None = Non
             SELECT to_char(a.date::date, 'IYYY-IW') AS wk, MIN(a.date) AS week_start,
                 SUM(CASE WHEN a.code NOT IN ('R','H') THEN 1 ELSE 0 END) AS scheduled,
                 SUM(CASE WHEN a.code='L' THEN 1 ELSE 0 END) AS late,
-                SUM(CASE WHEN a.code='E' THEN 1 ELSE 0 END) AS early,
+                -- early_min > 0, not code='E' -- see analytics_core.py's
+                -- EMP_AGG_SQL comment for why code='E' undercounts.
+                SUM(CASE WHEN a.early_min > 0 THEN 1 ELSE 0 END) AS early,
                 SUM(CASE WHEN a.code='M' THEN 1 ELSE 0 END) AS missing,
                 SUM(a.ot_min) AS ot_min_total
             FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
@@ -296,7 +298,7 @@ def analytics(days: int = 90, dept: str | None = None, company: str | None = Non
             SELECT a.day_name AS day,
                 SUM(CASE WHEN a.code NOT IN ('R','H') THEN 1 ELSE 0 END) AS scheduled,
                 SUM(CASE WHEN a.code='L' THEN 1 ELSE 0 END) AS late,
-                SUM(CASE WHEN a.code='E' THEN 1 ELSE 0 END) AS early
+                SUM(CASE WHEN a.early_min > 0 THEN 1 ELSE 0 END) AS early
             FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
             WHERE a.date >= %s {filter_clause} AND a.day_name IS NOT NULL
             GROUP BY a.day_name
