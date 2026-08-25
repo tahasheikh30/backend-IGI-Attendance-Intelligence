@@ -38,7 +38,7 @@ BORDER = colors.HexColor("#DCE3EC")
 ROW_ALT = colors.HexColor("#F5F7FA")
 
 LOGO_PATH = os.path.join(os.path.dirname(__file__), "assets", "igi-logo.png")
-LOGO_SIZE = 16 * mm  # square logo, drawn centered near the top of every page
+LOGO_SIZE = 26 * mm  # square logo, drawn centered near the top of every page
 
 styles = getSampleStyleSheet()
 STYLE_TITLE = ParagraphStyle("ReportTitle", parent=styles["Title"], fontSize=18, textColor=ACCENT_DARK, spaceAfter=2)
@@ -175,7 +175,7 @@ def _page_decorations(canvas, doc):
 
 def generate_department_report(dept: str, days: int, emps: list[dict], company: str | None = None) -> bytes:
     buf = io.BytesIO()
-    doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=34 * mm, bottomMargin=18 * mm,
+    doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=44 * mm, bottomMargin=18 * mm,
                              leftMargin=20 * mm, rightMargin=20 * mm)
     generated = datetime.datetime.now().strftime("%d %b %Y, %H:%M")
     # Company prefix disambiguates a department name that isn't guaranteed
@@ -224,7 +224,7 @@ CODE_LABELS = {
 def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], days: int,
                               weekly_hours: list[dict] | None = None) -> bytes:
     buf = io.BytesIO()
-    doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=34 * mm, bottomMargin=18 * mm,
+    doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=44 * mm, bottomMargin=18 * mm,
                              leftMargin=20 * mm, rightMargin=20 * mm)
     generated = datetime.datetime.now().strftime("%d %b %Y, %H:%M")
     flow = _header_flow(
