@@ -50,7 +50,7 @@ LOGO_SIZE = 26 * mm  # square logo, drawn centered near the top of every page
 
 styles = getSampleStyleSheet()
 STYLE_TITLE = ParagraphStyle("ReportTitle", parent=styles["Title"], fontSize=18, textColor=ACCENT_DARK, spaceAfter=2)
-STYLE_SUB = ParagraphStyle("ReportSub", parent=styles["Normal"], fontSize=10, textColor=MUTED, spaceAfter=14)
+STYLE_SUB = ParagraphStyle("ReportSub", parent=styles["Normal"], fontSize=10, textColor=MUTED, spaceAfter=14, alignment=1)
 STYLE_H2 = ParagraphStyle("H2", parent=styles["Heading2"], fontSize=12.5, textColor=ACCENT_DARK, spaceBefore=16, spaceAfter=6)
 STYLE_BODY = ParagraphStyle("Body", parent=styles["Normal"], fontSize=9.5, textColor=colors.HexColor("#22221F"), leading=13)
 STYLE_NOTE = ParagraphStyle("Note", parent=styles["Normal"], fontSize=8, textColor=MUTED, leading=11)
@@ -233,7 +233,7 @@ def _page_decorations(canvas, doc):
 
 def generate_department_report(dept: str, days: int, emps: list[dict], company: str | None = None) -> bytes:
     buf = io.BytesIO()
-    doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=44 * mm, bottomMargin=18 * mm,
+    doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=39 * mm, bottomMargin=18 * mm,
                              leftMargin=20 * mm, rightMargin=20 * mm)
     generated = datetime.datetime.now().strftime("%d %b %Y, %H:%M")
     # Company prefix disambiguates a department name that isn't guaranteed
@@ -284,7 +284,7 @@ CODE_LABELS = {
 def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], days: int,
                               weekly_hours: list[dict] | None = None) -> bytes:
     buf = io.BytesIO()
-    doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=44 * mm, bottomMargin=18 * mm,
+    doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=39 * mm, bottomMargin=18 * mm,
                              leftMargin=20 * mm, rightMargin=20 * mm)
     generated = datetime.datetime.now().strftime("%d %b %Y, %H:%M")
     flow = _header_flow(
