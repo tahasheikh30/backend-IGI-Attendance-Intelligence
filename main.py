@@ -1,8 +1,11 @@
 import os
+import logging
 import tempfile
+import datetime
 
 from fastapi import FastAPI, UploadFile, File, HTTPException, Response, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from db import init_db, get_conn
@@ -10,8 +13,24 @@ from ingest import ingest_file
 import analytics_core as ac
 import reports
 import auth
+from security import SecurityHeadersMiddleware, RateLimitMiddleware
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("attendance-api")
 
 app = FastAPI(title="Attendance Intelligence API")
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    # Anything that reaches here is a bug, not an expected error path --
+    # expected errors (bad input, missing records, auth failures) already
+    # raise HTTPException with a clear message elsewhere and never land
+    # here, since FastAPI dispatches those to its own more specific
+    # handler first. This is only the catch-all for genuine unhandled
+    # exceptions, so the client never sees a stack trace or internal path.
+    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+    return JSONResponse(status_code=500, content={"detail": "Something went wrong. Please try again."})
 
 # CORS_ORIGINS is a comma-separated list of allowed frontend origins, e.g.
 # "https://your-app.vercel.app,https://your-app-git-main.vercel.app".
@@ -20,7 +39,20 @@ app = FastAPI(title="Attendance Intelligence API")
 # wildcard origin means any website can call this API from a browser.
 _origins_env = os.environ.get("CORS_ORIGINS", "*")
 _origins = ["*"] if _origins_env.strip() == "*" else [o.strip() for o in _origins_env.split(",") if o.strip()]
+if _origins == ["*"]:
+    logger.warning(
+        "CORS_ORIGINS is not set -- allowing requests from any origin. "
+        "Set CORS_ORIGINS to your frontend's real domain(s) before this "
+        "handles production traffic."
+    )
 
+# Middleware order: add_middleware() stacks outward-in, so the LAST one
+# added is the OUTERMOST -- the first to see a request, the last to touch
+# a response. CORS is added last so it wraps everything (including error
+# responses from the handlers above), and always gets to answer preflight
+# OPTIONS requests and attach Access-Control-* headers.
+app.add_middleware(SecurityHeadersMiddleware)
+app.add_middleware(RateLimitMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_origins,
@@ -48,12 +80,26 @@ def login(body: LoginRequest, request: Request):
     return {"access_token": token, "token_type": "bearer"}
 
 
+@app.get("/api/me")
+def me(user: dict = Depends(auth.get_current_user)):
+    """Lets the frontend know who's logged in and what they can see --
+    called once after login/refresh so the UI can hide admin-only nav
+    (upload, user management) and the company switcher for managers."""
+    return user
+
+
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25MB -- generous for an attendance export, guards against abuse
+
+
 @app.post("/api/upload")
-async def upload(file: UploadFile = File(...), user: str = Depends(auth.require_auth)):
+async def upload(file: UploadFile = File(...), user: dict = Depends(auth.require_admin)):
     if not file.filename.lower().endswith((".xlsx", ".xlsm")):
         raise HTTPException(400, "Please upload an .xlsx export from the attendance system")
+    contents = await file.read()
+    if len(contents) > MAX_UPLOAD_BYTES:
+        raise HTTPException(400, "File is too large (max 25MB).")
     with tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx") as tmp:
-        tmp.write(await file.read())
+        tmp.write(contents)
         tmp_path = tmp.name
     try:
         summary = ingest_file(tmp_path, file.filename)
@@ -68,14 +114,14 @@ async def upload(file: UploadFile = File(...), user: str = Depends(auth.require_
 
 
 @app.get("/api/uploads")
-def list_uploads(user: str = Depends(auth.require_auth)):
+def list_uploads(user: dict = Depends(auth.require_admin)):
     with get_conn() as conn:
         rows = conn.execute("SELECT * FROM upload_batches ORDER BY id DESC").fetchall()
     return [dict(r) for r in rows]
 
 
 @app.delete("/api/uploads/{batch_id}")
-def delete_upload(batch_id: int, user: str = Depends(auth.require_auth)):
+def delete_upload(batch_id: int, user: dict = Depends(auth.require_admin)):
     """
     Deletes the upload history entry AND any attendance rows still
     attributed to it. Because ingestion upserts by (emp_no, date), a row's
@@ -99,8 +145,14 @@ def delete_upload(batch_id: int, user: str = Depends(auth.require_auth)):
 
 
 @app.get("/api/overview")
-def overview(days: int = 30, company: str | None = None, user: str = Depends(auth.require_auth)):
-    emps = ac.score_anomalies(ac.employee_rows(days, company=company))
+def overview(days: int = 30, company: str | None = None, user: dict = Depends(auth.get_current_user)):
+    # Admins can filter by company via the query param as before. Managers
+    # are always scoped to exactly their granted departments regardless of
+    # what's passed here -- there's no company switcher in their UI, and
+    # even if there were, dept_scope_for already encodes company per
+    # department so a separate company filter would be redundant/unsafe.
+    scope = auth.dept_scope_for(user)
+    emps = ac.score_anomalies(ac.employee_rows(days, company=company, dept_scope=scope))
     depts = {}
     for e in emps:
         d = depts.setdefault(e["dept"], {"dept": e["dept"], "employees": 0, "late": 0, "early": 0,
@@ -149,7 +201,12 @@ def overview(days: int = 30, company: str | None = None, user: str = Depends(aut
 
 
 @app.get("/api/companies")
-def list_companies(user: str = Depends(auth.require_auth)):
+def list_companies(user: dict = Depends(auth.get_current_user)):
+    if user["role"] == "manager":
+        # No separate query needed -- a manager's own department grants
+        # already say exactly which companies they can see.
+        companies = sorted({d["company"] for d in user["departments"] if d["company"]})
+        return [{"company": c} for c in companies]
     with get_conn() as conn:
         rows = conn.execute(
             "SELECT company, COUNT(*) as employees FROM employees "
@@ -160,7 +217,16 @@ def list_companies(user: str = Depends(auth.require_auth)):
 
 
 @app.get("/api/departments")
-def list_departments(company: str | None = None, user: str = Depends(auth.require_auth)):
+def list_departments(company: str | None = None, user: dict = Depends(auth.get_current_user)):
+    if user["role"] == "manager":
+        depts = user["departments"]
+        if company:
+            depts = [d for d in depts if d["company"] == company]
+        # employees counts aren't loaded here (would need a per-dept
+        # query) -- the sidebar and dept picker only ever read `.dept`
+        # and `.employees`, and 0 renders fine; the department detail
+        # page fetches the real count once you open it.
+        return [{"dept": d["dept"], "company": d["company"], "employees": 0} for d in depts]
     with get_conn() as conn:
         if company:
             rows = conn.execute(
@@ -176,11 +242,13 @@ def list_departments(company: str | None = None, user: str = Depends(auth.requir
 
 
 @app.get("/api/departments/{dept}")
-def department_detail(dept: str, days: int = 30, company: str | None = None, user: str = Depends(auth.require_auth)):
-    # company is optional so old links without it still work, but when a
-    # company IS selected (dept names aren't guaranteed unique across
-    # companies) this keeps the drill-down scoped to that company instead
-    # of silently pooling in a same-named department from another company.
+def department_detail(dept: str, days: int = 30, company: str | None = None, user: dict = Depends(auth.get_current_user)):
+    # company is optional so old links without it still work for admins,
+    # but when a company IS selected (dept names aren't guaranteed unique
+    # across companies) this keeps the drill-down scoped to that company
+    # instead of silently pooling in a same-named department from another
+    # company. Managers must always match one of their explicit grants.
+    auth.assert_department_access(user, dept, company)
     emps = ac.score_anomalies(ac.employee_rows(days, dept, company))
     if not emps:
         raise HTTPException(404, f"No data for department '{dept}' in this window")
@@ -200,7 +268,8 @@ def department_detail(dept: str, days: int = 30, company: str | None = None, use
 
 
 @app.get("/api/departments/{dept}/report")
-def department_report(dept: str, days: int = 30, company: str | None = None, user: str = Depends(auth.require_auth)):
+def department_report(dept: str, days: int = 30, company: str | None = None, user: dict = Depends(auth.get_current_user)):
+    auth.assert_department_access(user, dept, company)
     emps = ac.score_anomalies(ac.employee_rows(days, dept, company))
     if not emps:
         raise HTTPException(404, f"No data for department '{dept}' in this window")
@@ -213,12 +282,16 @@ def department_report(dept: str, days: int = 30, company: str | None = None, use
 
 
 @app.get("/api/employees/{emp_no}")
-def employee_detail(emp_no: str, days: int = 365, user: str = Depends(auth.require_auth)):
+def employee_detail(emp_no: str, days: int = 365, user: dict = Depends(auth.get_current_user)):
     cutoff = ac.cutoff(days)
     with get_conn() as conn:
         emp = conn.execute("SELECT * FROM employees WHERE emp_no = %s", (emp_no,)).fetchone()
         if not emp:
             raise HTTPException(404, "Employee not found")
+        # Access is checked against the employee's OWN dept/company, not
+        # anything the caller passed in -- a manager can't view someone
+        # outside their granted departments no matter what URL they hit.
+        auth.assert_department_access(user, emp["dept"], emp["company"])
         daily = conn.execute(
             "SELECT date, day_name, shift, time_in, time_out, late_min, early_min, ot_min, code, remarks "
             "FROM attendance WHERE emp_no = %s AND date >= %s ORDER BY date", (emp_no, cutoff)
@@ -238,11 +311,12 @@ def employee_detail(emp_no: str, days: int = 365, user: str = Depends(auth.requi
 
 
 @app.get("/api/employees/{emp_no}/report")
-def employee_report(emp_no: str, days: int = 365, user: str = Depends(auth.require_auth)):
+def employee_report(emp_no: str, days: int = 365, user: dict = Depends(auth.get_current_user)):
     with get_conn() as conn:
         emp = conn.execute("SELECT * FROM employees WHERE emp_no = %s", (emp_no,)).fetchone()
         if not emp:
             raise HTTPException(404, "Employee not found")
+        auth.assert_department_access(user, emp["dept"], emp["company"])
         cutoff = ac.cutoff(days)
         daily = conn.execute(
             "SELECT date, day_name, shift, time_in, time_out, late_min, early_min, ot_min, code, remarks "
@@ -264,19 +338,42 @@ def employee_report(emp_no: str, days: int = 365, user: str = Depends(auth.requi
 
 
 @app.get("/api/analytics")
-def analytics(days: int = 90, dept: str | None = None, company: str | None = None, user: str = Depends(auth.require_auth)):
+def analytics(days: int = 90, dept: str | None = None, company: str | None = None, user: dict = Depends(auth.get_current_user)):
     cutoff = ac.cutoff(days)
-    # Built up rather than a single fixed clause, since dept and company
-    # filters are independent -- either, both, or neither may be present.
-    filters = []
+
+    # Managers are always scoped to their granted departments. If they
+    # pass a specific dept (drilling into one from their own list), it's
+    # validated against their grants and narrows the view to just that
+    # one department; otherwise the view aggregates across everything
+    # they're granted. Admins keep the original dept/company query-param
+    # behavior unchanged (scope stays None -- "no extra restriction").
+    scope = auth.dept_scope_for(user)
+    if scope is not None and dept:
+        auth.assert_department_access(user, dept, company)
+        scope = [(company or "", dept)]
+
     base_params = [cutoff]
-    if dept:
-        filters.append("AND e.dept = %s")
-        base_params.append(dept)
-    if company:
-        filters.append("AND e.company = %s")
-        base_params.append(company)
-    filter_clause = " ".join(filters)
+    if scope is not None:
+        if not scope:
+            # Authenticated manager with no department grants yet --
+            # show nothing rather than erroring or falling back to "all".
+            filter_clause = "AND 1=0"
+        else:
+            clause = " OR ".join(["(e.company = %s AND e.dept = %s)"] * len(scope))
+            filter_clause = f"AND ({clause})"
+            for c, d in scope:
+                base_params.extend([c or "", d])
+    else:
+        # Built up rather than a single fixed clause, since dept and company
+        # filters are independent -- either, both, or neither may be present.
+        filters = []
+        if dept:
+            filters.append("AND e.dept = %s")
+            base_params.append(dept)
+        if company:
+            filters.append("AND e.company = %s")
+            base_params.append(company)
+        filter_clause = " ".join(filters)
     base_params = tuple(base_params)
 
     with get_conn() as conn:
@@ -366,7 +463,7 @@ def analytics(days: int = 90, dept: str | None = None, company: str | None = Non
             "scheduled": sched,
         })
 
-    all_emps = ac.employee_rows(days, dept, company)
+    all_emps = ac.employee_rows(days, dept, company, dept_scope=scope)
     dept_group = {}
     for e in all_emps:
         d = dept_group.setdefault(e["dept"], {"dept": e["dept"], "employees": 0, "late": 0, "early": 0,
@@ -403,3 +500,170 @@ def analytics(days: int = 90, dept: str | None = None, company: str | None = Non
         "mostPunctual": most_punctual,
         "needsAttention": needs_attention,
     }
+
+
+# =========================================================================
+# User management -- all admin-only. Lets HR create manager accounts and
+# grant/revoke which (company, dept) pairs each one can see, without
+# touching the database directly after the first admin is bootstrapped
+# (see bootstrap_admin.py).
+# =========================================================================
+
+class DepartmentGrant(BaseModel):
+    company: str
+    dept: str
+
+
+class CreateUserRequest(BaseModel):
+    username: str
+    name: str
+    password: str
+    role: str  # "admin" or "manager"
+    departments: list[DepartmentGrant] = []
+
+
+class UpdateUserRequest(BaseModel):
+    name: str | None = None
+    role: str | None = None
+    active: bool | None = None
+    departments: list[DepartmentGrant] | None = None  # None = leave as-is, [] = revoke everything
+
+
+class ResetPasswordRequest(BaseModel):
+    password: str
+
+
+def _set_user_departments(conn, user_id: int, departments: list[DepartmentGrant]):
+    conn.execute("DELETE FROM user_department_access WHERE user_id = %s", (user_id,))
+    if departments:
+        conn.executemany(
+            "INSERT INTO user_department_access (user_id, company, dept) VALUES (%s,%s,%s) "
+            "ON CONFLICT DO NOTHING",
+            [(user_id, d.company or "", d.dept) for d in departments],
+        )
+
+
+def _user_out(conn, row) -> dict:
+    departments = conn.execute(
+        "SELECT company, dept FROM user_department_access WHERE user_id = %s ORDER BY company, dept",
+        (row["id"],),
+    ).fetchall()
+    return {
+        "id": row["id"], "username": row["username"], "name": row["name"],
+        "role": row["role"], "active": row["active"], "createdAt": row["created_at"],
+        "departments": [{"company": d["company"], "dept": d["dept"]} for d in departments],
+    }
+
+
+@app.get("/api/users")
+def list_users(admin: dict = Depends(auth.require_admin)):
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM users ORDER BY username").fetchall()
+        return [_user_out(conn, r) for r in rows]
+
+
+@app.post("/api/users")
+def create_user(body: CreateUserRequest, admin: dict = Depends(auth.require_admin)):
+    if body.role not in ("admin", "manager"):
+        raise HTTPException(400, "role must be 'admin' or 'manager'")
+    if len(body.password) < 8:
+        raise HTTPException(400, "Password must be at least 8 characters")
+    with get_conn() as conn:
+        existing = conn.execute("SELECT id FROM users WHERE username = %s", (body.username,)).fetchone()
+        if existing:
+            raise HTTPException(409, "That username is already taken")
+        cur = conn.execute(
+            "INSERT INTO users (username, name, password_hash, role, active, created_at) "
+            "VALUES (%s,%s,%s,%s,TRUE,%s) RETURNING id",
+            (body.username, body.name, auth.hash_password(body.password), body.role,
+             datetime.datetime.now().isoformat(timespec="seconds")),
+        )
+        new_id = cur.fetchone()["id"]
+        cur.close()
+        if body.role == "manager":
+            _set_user_departments(conn, new_id, body.departments)
+        row = conn.execute("SELECT * FROM users WHERE id = %s", (new_id,)).fetchone()
+        result = _user_out(conn, row)
+    logger.info("Admin %s created user %r (role=%s)", admin["username"], body.username, body.role)
+    return result
+
+
+@app.patch("/api/users/{user_id}")
+def update_user(user_id: int, body: UpdateUserRequest, admin: dict = Depends(auth.require_admin)):
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id = %s", (user_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "User not found")
+
+        if body.role is not None and body.role not in ("admin", "manager"):
+            raise HTTPException(400, "role must be 'admin' or 'manager'")
+        if body.active is False and row["id"] == admin["id"]:
+            raise HTTPException(400, "You can't deactivate your own account")
+        if body.role == "manager" and row["id"] == admin["id"] and row["role"] == "admin":
+            raise HTTPException(400, "You can't demote your own account -- have another admin do it")
+
+        updates, params = [], []
+        if body.name is not None:
+            updates.append("name = %s")
+            params.append(body.name)
+        if body.role is not None:
+            updates.append("role = %s")
+            params.append(body.role)
+        if body.active is not None:
+            updates.append("active = %s")
+            params.append(body.active)
+        if updates:
+            params.append(user_id)
+            conn.execute(f"UPDATE users SET {', '.join(updates)} WHERE id = %s", params)
+
+        if body.departments is not None:
+            _set_user_departments(conn, user_id, body.departments)
+
+        row = conn.execute("SELECT * FROM users WHERE id = %s", (user_id,)).fetchone()
+        result = _user_out(conn, row)
+    logger.info("Admin %s updated user id=%s", admin["username"], user_id)
+    return result
+
+
+@app.post("/api/users/{user_id}/reset-password")
+def reset_password(user_id: int, body: ResetPasswordRequest, admin: dict = Depends(auth.require_admin)):
+    if len(body.password) < 8:
+        raise HTTPException(400, "Password must be at least 8 characters")
+    with get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE users SET password_hash = %s WHERE id = %s", (auth.hash_password(body.password), user_id)
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(404, "User not found")
+        cur.close()
+    logger.info("Admin %s reset password for user id=%s", admin["username"], user_id)
+    return {"ok": True}
+
+
+@app.delete("/api/users/{user_id}")
+def delete_user(user_id: int, admin: dict = Depends(auth.require_admin)):
+    if user_id == admin["id"]:
+        raise HTTPException(400, "You can't delete your own account")
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM users WHERE id = %s", (user_id,))
+        deleted = cur.rowcount
+        cur.close()
+    if deleted == 0:
+        raise HTTPException(404, "User not found")
+    logger.info("Admin %s deleted user id=%s", admin["username"], user_id)
+    return {"deleted": user_id}
+
+
+@app.get("/api/departments/all")
+def list_all_departments(admin: dict = Depends(auth.require_admin)):
+    """Every distinct (company, dept) pair with a headcount -- used by the
+    admin panel's department-grant picker when creating/editing a manager.
+    Unlike GET /api/departments, this always groups by company AND dept
+    together so same-named departments in different companies show up as
+    distinct, selectable rows."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT company, dept, COUNT(*) as employees FROM employees "
+            "GROUP BY company, dept ORDER BY company, dept"
+        ).fetchall()
+    return [{"company": r["company"] or "", "dept": r["dept"], "employees": r["employees"]} for r in rows]

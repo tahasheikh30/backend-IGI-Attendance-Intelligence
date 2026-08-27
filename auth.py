@@ -1,41 +1,35 @@
 """
-Authentication for a single pre-provisioned account (this is an internal
-HR tool, not a multi-user system with signup). Two things worth reading
-before touching this file:
+Multi-user authentication & RBAC for the HR attendance tool.
 
-1. HR_PASSWORD_HASH below is a bcrypt hash of the default password this
-   app was built with. Hardcoding a *hash* (not the plaintext) as a
-   fallback means the app works out of the box, but anyone with read
-   access to this source can attempt to crack that hash offline. Before
-   this touches real HR data in production, set HR_USERNAME and
-   HR_PASSWORD_HASH as environment variables instead (see .env.example)
-   -- that overrides these fallbacks and keeps the real credential out
-   of source control entirely.
+Two roles:
+  - "admin"   -- HR staff. Full access: every company/department, upload/
+                 delete attendance data, manage other user accounts.
+  - "manager" -- Department managers. Read-only, and only within the
+                 (company, dept) pairs they've been explicitly granted in
+                 user_department_access (see db.py). A manager with no
+                 rows there is authenticated but sees nothing -- access
+                 has to be granted per department by an admin, never
+                 inferred from anything else.
 
-2. JWT_SECRET has NO safe hardcoded fallback -- it's the key that signs
-   every session token, so a hardcoded value would mean anyone reading
-   this file could forge a valid login. It's read lazily (only when a
-   token is actually issued or checked) so /api/health still works
-   without it, but auth itself will hard-fail with a clear error until
-   it's set. Generate one with:
-       python3 -c "import secrets; print(secrets.token_hex(32))"
+There's no hardcoded fallback account anymore -- every login is checked
+against the `users` table. The very first admin has to be created directly
+against the database with bootstrap_admin.py, since there's no admin yet
+to use the in-app "create user" panel to create one.
 """
 
 import os
 import time
+import logging
 import datetime
 from collections import defaultdict
 
 import bcrypt
 import jwt
-from fastapi import HTTPException, Header, Request
+from fastapi import HTTPException, Header, Request, Depends
 
-HR_USERNAME = os.environ.get("HR_USERNAME", "hr-mode")
-# Default hash is for "Life@IGI9" -- see module docstring above.
-HR_PASSWORD_HASH = os.environ.get(
-    "HR_PASSWORD_HASH",
-    "$2b$12$a2GC1ZDSh.kmlyx/molBgO3PuVkTkKIyib5rayeLzzSbt.zZy6DMG",
-)
+from db import get_conn
+
+logger = logging.getLogger("auth")
 
 TOKEN_EXPIRE_HOURS = float(os.environ.get("TOKEN_EXPIRE_HOURS", "12"))
 JWT_ALGORITHM = "HS256"
@@ -63,6 +57,7 @@ def _check_lockout(client_id: str):
     _failed_attempts[client_id] = attempts
     if len(attempts) >= MAX_FAILED_ATTEMPTS:
         retry_after = int(LOCKOUT_SECONDS - (now - attempts[0]))
+        logger.warning("Login lockout in effect for client %s (retry in %ss)", client_id, max(retry_after, 1))
         raise HTTPException(
             429,
             f"Too many failed login attempts. Try again in {max(retry_after, 1)} seconds.",
@@ -90,36 +85,122 @@ def _jwt_secret() -> str:
     return secret
 
 
+def hash_password(password: str) -> str:
+    """Used by the user-management endpoints when creating a user or
+    resetting a password -- never call bcrypt directly outside this file."""
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+
+
+def _department_scope(conn, user_id: int) -> list[dict]:
+    rows = conn.execute(
+        "SELECT company, dept FROM user_department_access WHERE user_id = %s ORDER BY company, dept",
+        (user_id,),
+    ).fetchall()
+    return [{"company": r["company"], "dept": r["dept"]} for r in rows]
+
+
 def login(request: Request, username: str, password: str) -> str:
-    """Validates credentials and returns a signed JWT, or raises HTTPException."""
+    """Validates credentials against the users table and returns a signed JWT."""
     client_id = _client_id(request)
     _check_lockout(client_id)
 
-    valid_username = username == HR_USERNAME
-    valid_password = bcrypt.checkpw(password.encode(), HR_PASSWORD_HASH.encode())
+    with get_conn() as conn:
+        user = conn.execute("SELECT * FROM users WHERE username = %s", (username,)).fetchone()
 
-    if not (valid_username and valid_password):
+    valid = bool(user) and user["active"] and bcrypt.checkpw(password.encode(), user["password_hash"].encode())
+
+    if not valid:
         _record_failure(client_id)
+        logger.warning("Failed login attempt for username=%r from client %s", username, client_id)
         raise HTTPException(401, "Incorrect username or password.")
 
     _record_success(client_id)
+    logger.info("Successful login for username=%r (role=%s) from client %s", username, user["role"], client_id)
     expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=TOKEN_EXPIRE_HOURS)
-    payload = {"sub": username, "exp": expires}
+    # The token only carries identity (uid/sub), never role or department
+    # scope -- those are looked up fresh from the database on every
+    # request (see get_current_user below), so deactivating a user or
+    # changing their department access takes effect immediately instead
+    # of only once their existing token happens to expire.
+    payload = {"sub": username, "uid": user["id"], "exp": expires}
     return jwt.encode(payload, _jwt_secret(), algorithm=JWT_ALGORITHM)
 
 
-def require_auth(authorization: str = Header(None)) -> str:
-    """
-    FastAPI dependency -- add `user: str = Depends(require_auth)` to any
-    route that needs a logged-in session. Returns the username on success.
-    """
+def _decode_token(authorization: str) -> dict:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(401, "Not authenticated.")
     token = authorization.removeprefix("Bearer ").strip()
     try:
-        payload = jwt.decode(token, _jwt_secret(), algorithms=[JWT_ALGORITHM])
+        return jwt.decode(token, _jwt_secret(), algorithms=[JWT_ALGORITHM])
     except jwt.ExpiredSignatureError:
         raise HTTPException(401, "Session expired, please log in again.")
     except jwt.InvalidTokenError:
         raise HTTPException(401, "Invalid session, please log in again.")
-    return payload["sub"]
+
+
+def get_current_user(authorization: str = Header(None)) -> dict:
+    """
+    FastAPI dependency -- add `user: dict = Depends(auth.get_current_user)`
+    to any route that needs a logged-in session and cares about role or
+    department scope. Returns:
+        {id, username, name, role, departments: [{company, dept}, ...]}
+    `departments` is only meaningful for role == "manager"; admins aren't
+    scoped by it at all (see assert_department_access below).
+    """
+    payload = _decode_token(authorization)
+    with get_conn() as conn:
+        user = conn.execute("SELECT * FROM users WHERE id = %s", (payload["uid"],)).fetchone()
+        if not user or not user["active"]:
+            raise HTTPException(401, "This account is no longer active. Contact an admin.")
+        departments = _department_scope(conn, user["id"]) if user["role"] == "manager" else []
+
+    return {
+        "id": user["id"],
+        "username": user["username"],
+        "name": user["name"],
+        "role": user["role"],
+        "departments": departments,
+    }
+
+
+def require_auth(user: dict = Depends(get_current_user)) -> str:
+    """
+    Back-compat convenience for routes that only need to confirm *someone*
+    is logged in and don't care about role -- returns just the username.
+    Prefer get_current_user directly for anything that needs role- or
+    department-based access control.
+    """
+    return user["username"]
+
+
+def require_admin(user: dict = Depends(get_current_user)) -> dict:
+    """FastAPI dependency for admin-only routes (uploads, user management)."""
+    if user["role"] != "admin":
+        raise HTTPException(403, "This action requires HR admin access.")
+    return user
+
+
+def dept_scope_for(user: dict) -> list[tuple[str, str]] | None:
+    """
+    Returns the (company, dept) list to pass as analytics_core's
+    dept_scope for this user, or None for an admin (meaning: no scoping,
+    see everything). Centralizes the admin/manager branch so route
+    handlers don't have to repeat it.
+    """
+    if user["role"] == "admin":
+        return None
+    return [(d["company"], d["dept"]) for d in user["departments"]]
+
+
+def assert_department_access(user: dict, dept: str, company: str | None):
+    """Raises 403 if `user` isn't authorized to view this (company, dept).
+    Admins always pass. Call this on every single-department drill-down
+    route (department detail/report, employee detail/report) before doing
+    any work, since those aren't naturally scoped by dept_scope_for."""
+    if user["role"] == "admin":
+        return
+    company_norm = company or ""
+    for d in user["departments"]:
+        if d["dept"] == dept and (d["company"] or "") == company_norm:
+            return
+    raise HTTPException(403, "You don't have access to this department.")
