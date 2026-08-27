@@ -162,6 +162,24 @@ def _cell(row, col_map, field):
     return row[i]
 
 
+def _clean_text(v):
+    """Collapses incidental whitespace differences between exports (a
+    stray trailing space, a doubled internal space, a stray tab) so the
+    same department/company/name doesn't silently split into two
+    distinct values across uploads. That matters beyond cosmetics --
+    manager/HOD access grants (user_department_access/user_company_access)
+    are keyed on this exact text, so a re-upload that spells a department
+    slightly differently than the string a grant was created against
+    would otherwise orphan that grant, matching zero employees. Leaves
+    non-string values (e.g. None for a blank cell) untouched, and turns
+    a whitespace-only cell into None rather than "".
+    """
+    if not isinstance(v, str):
+        return v
+    v = " ".join(v.split())
+    return v or None
+
+
 def _classify(shift, shift_start, shift_end, time_in, time_out, remarks):
     """Returns (code, late_min, early_min, ot_min)."""
     remarks = (remarks or "").strip()
@@ -231,11 +249,11 @@ def ingest_file(path: str, filename: str) -> dict:
         if emp_no is None:
             continue
 
-        name = _cell(r, col_map, "name")
-        company = _cell(r, col_map, "company")
-        dept = _cell(r, col_map, "dept")
-        grade = _cell(r, col_map, "grade")
-        status = _cell(r, col_map, "status")  # optional -- None if the export doesn't include it
+        name = _clean_text(_cell(r, col_map, "name"))
+        company = _clean_text(_cell(r, col_map, "company"))
+        dept = _clean_text(_cell(r, col_map, "dept"))
+        grade = _clean_text(_cell(r, col_map, "grade"))
+        status = _clean_text(_cell(r, col_map, "status"))  # optional -- None if the export doesn't include it
         date = _cell(r, col_map, "date")
         day = _cell(r, col_map, "day")
         shift = _cell(r, col_map, "shift")
@@ -249,7 +267,7 @@ def ingest_file(path: str, filename: str) -> dict:
         # late_min/early_min are computed independently from the
         # company's own grace-period policy above.
 
-        emp_no = str(emp_no)
+        emp_no = _clean_text(str(emp_no))
         employees[emp_no] = (emp_no, name, dept or "Unassigned", grade, status, company)
 
         d = date.date().isoformat() if isinstance(date, datetime.datetime) else str(date)
