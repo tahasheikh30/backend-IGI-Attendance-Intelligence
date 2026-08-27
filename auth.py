@@ -99,6 +99,13 @@ def _department_scope(conn, user_id: int) -> list[dict]:
     return [{"company": r["company"], "dept": r["dept"]} for r in rows]
 
 
+def _company_scope(conn, user_id: int) -> list[str]:
+    rows = conn.execute(
+        "SELECT company FROM user_company_access WHERE user_id = %s ORDER BY company", (user_id,)
+    ).fetchall()
+    return [r["company"] for r in rows]
+
+
 def login(request: Request, username: str, password: str) -> str:
     """Validates credentials against the users table and returns a signed JWT."""
     client_id = _client_id(request)
@@ -142,10 +149,12 @@ def get_current_user(authorization: str = Header(None)) -> dict:
     """
     FastAPI dependency -- add `user: dict = Depends(auth.get_current_user)`
     to any route that needs a logged-in session and cares about role or
-    department scope. Returns:
-        {id, username, name, role, departments: [{company, dept}, ...]}
-    `departments` is only meaningful for role == "manager"; admins aren't
-    scoped by it at all (see assert_department_access below).
+    scope. Returns:
+        {id, username, name, role,
+         companies: [company, ...],           # only meaningful for "hod"
+         departments: [{company, dept}, ...]}  # only meaningful for "manager"
+    Admins aren't scoped by either list -- see dept_scope_for /
+    company_scope_for / assert_department_access below.
     """
     payload = _decode_token(authorization)
     with get_conn() as conn:
@@ -153,12 +162,14 @@ def get_current_user(authorization: str = Header(None)) -> dict:
         if not user or not user["active"]:
             raise HTTPException(401, "This account is no longer active. Contact an admin.")
         departments = _department_scope(conn, user["id"]) if user["role"] == "manager" else []
+        companies = _company_scope(conn, user["id"]) if user["role"] == "hod" else []
 
     return {
         "id": user["id"],
         "username": user["username"],
         "name": user["name"],
         "role": user["role"],
+        "companies": companies,
         "departments": departments,
     }
 
@@ -183,22 +194,52 @@ def require_admin(user: dict = Depends(get_current_user)) -> dict:
 def dept_scope_for(user: dict) -> list[tuple[str, str]] | None:
     """
     Returns the (company, dept) list to pass as analytics_core's
-    dept_scope for this user, or None for an admin (meaning: no scoping,
-    see everything). Centralizes the admin/manager branch so route
-    handlers don't have to repeat it.
+    dept_scope for this user, or None if this user isn't scoped that way
+    (admin, hod, or -- vacuously -- any role other than manager). Only
+    ever non-None for role == "manager". Centralizes the role branch so
+    route handlers don't have to repeat it.
     """
-    if user["role"] == "admin":
+    if user["role"] != "manager":
         return None
     return [(d["company"], d["dept"]) for d in user["departments"]]
 
 
+def company_scope_for(user: dict) -> list[str] | None:
+    """
+    Returns the company list to pass as analytics_core's company_scope
+    for this user, or None if this user isn't scoped that way. Only ever
+    non-None for role == "hod". Mutually exclusive with dept_scope_for by
+    construction -- exactly one of the two (or neither, for admin) is
+    non-None for any given user, since role determines which applies.
+    """
+    if user["role"] != "hod":
+        return None
+    return list(user["companies"])
+
+
 def assert_department_access(user: dict, dept: str, company: str | None):
     """Raises 403 if `user` isn't authorized to view this (company, dept).
-    Admins always pass. Call this on every single-department drill-down
+    Admins always pass. HODs pass if the company matches one of their
+    company grants (any department within it). Managers need an exact
+    (company, dept) grant. Call this on every single-department drill-down
     route (department detail/report, employee detail/report) before doing
-    any work, since those aren't naturally scoped by dept_scope_for."""
+    any work, since those aren't naturally scoped by dept_scope_for /
+    company_scope_for."""
     if user["role"] == "admin":
         return
+
+    if user["role"] == "hod":
+        if company and company in user["companies"]:
+            return
+        if not company and len(user["companies"]) == 1:
+            # Unambiguous -- they only have one company, so an omitted
+            # company param can only mean that one.
+            return
+        if not company:
+            raise HTTPException(400, "Please specify a company - you have access to more than one.")
+        raise HTTPException(403, "You don't have access to that company.")
+
+    # manager
     company_norm = company or ""
     for d in user["departments"]:
         if d["dept"] == dept and (d["company"] or "") == company_norm:

@@ -35,8 +35,7 @@ EMP_AGG_SQL = """
         SUM(CASE WHEN a.late_min > 0 AND a.ot_min > 0 THEN 1 ELSE 0 END) AS late_with_ot
     FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
     WHERE a.date >= %s
-    {dept_filter}
-    {company_filter}
+    {extra_filter}
     GROUP BY e.emp_no
 """
 
@@ -46,17 +45,55 @@ def cutoff(days: int) -> str:
     return (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
 
 
-def employee_rows(days: int, dept: str | None = None, company: str | None = None):
+def employee_rows(days: int, dept: str | None = None, company: str | None = None,
+                   dept_scope: list[tuple[str, str]] | None = None,
+                   company_scope: list[str] | None = None):
+    """
+    dept/company: the existing single-department, single-company filters
+    used by admin-facing drill-downs (department page, employee page).
+
+    dept_scope: a manager's exact (company, dept) grants -- see
+    user_department_access. An empty list correctly returns no rows
+    rather than falling back to "everything".
+
+    company_scope: an HOD's granted companies -- see user_company_access.
+    Unlike dept_scope, this matches EVERY department within those
+    companies, including ones added by a later upload. Also returns no
+    rows for an empty list.
+
+    At most one of dept_scope/company_scope should be passed (mutually
+    exclusive with each other and with dept/company); auth.py's
+    dept_scope_for/company_scope_for helpers already guarantee this by
+    construction, since a user's role determines exactly which one (if
+    either) is non-None.
+    """
     cut = cutoff(days)
-    sql = EMP_AGG_SQL.format(
-        dept_filter="AND e.dept = %s" if dept else "",
-        company_filter="AND e.company = %s" if company else "",
-    )
     params = [cut]
-    if dept:
-        params.append(dept)
-    if company:
-        params.append(company)
+
+    if dept_scope is not None:
+        if not dept_scope:
+            return []
+        clause = " OR ".join(["(e.company = %s AND e.dept = %s)"] * len(dept_scope))
+        extra_filter = f"AND ({clause})"
+        for c, d in dept_scope:
+            params.extend([c or "", d])
+    elif company_scope is not None:
+        if not company_scope:
+            return []
+        placeholders = ", ".join(["%s"] * len(company_scope))
+        extra_filter = f"AND e.company IN ({placeholders})"
+        params.extend(company_scope)
+    else:
+        parts = []
+        if dept:
+            parts.append("e.dept = %s")
+            params.append(dept)
+        if company:
+            parts.append("e.company = %s")
+            params.append(company)
+        extra_filter = ("AND " + " AND ".join(parts)) if parts else ""
+
+    sql = EMP_AGG_SQL.format(extra_filter=extra_filter)
     with get_conn() as conn:
         rows = conn.execute(sql, params).fetchall()
 

@@ -146,13 +146,22 @@ def delete_upload(batch_id: int, user: dict = Depends(auth.require_admin)):
 
 @app.get("/api/overview")
 def overview(days: int = 30, company: str | None = None, user: dict = Depends(auth.get_current_user)):
-    # Admins can filter by company via the query param as before. Managers
-    # are always scoped to exactly their granted departments regardless of
-    # what's passed here -- there's no company switcher in their UI, and
-    # even if there were, dept_scope_for already encodes company per
-    # department so a separate company filter would be redundant/unsafe.
+    # Admins can filter by company via the query param as before.
+    # Managers are always scoped to exactly their granted departments
+    # (dept_scope), ignoring `company` -- there's no company switcher in
+    # their UI. HODs are scoped to their granted companies (company_scope,
+    # every department within them); if they also pass `company`, it must
+    # be one of their own and narrows the view to just that company.
     scope = auth.dept_scope_for(user)
-    emps = ac.score_anomalies(ac.employee_rows(days, company=company, dept_scope=scope))
+    cscope = auth.company_scope_for(user)
+    if cscope is not None and company:
+        if company not in cscope:
+            raise HTTPException(403, "You don't have access to that company.")
+        cscope = [company]
+    plain_company_filter = company if (scope is None and cscope is None) else None
+    emps = ac.score_anomalies(
+        ac.employee_rows(days, company=plain_company_filter, dept_scope=scope, company_scope=cscope)
+    )
     depts = {}
     for e in emps:
         d = depts.setdefault(e["dept"], {"dept": e["dept"], "employees": 0, "late": 0, "early": 0,
@@ -207,6 +216,17 @@ def list_companies(user: dict = Depends(auth.get_current_user)):
         # already say exactly which companies they can see.
         companies = sorted({d["company"] for d in user["departments"] if d["company"]})
         return [{"company": c} for c in companies]
+    if user["role"] == "hod":
+        if not user["companies"]:
+            return []
+        with get_conn() as conn:
+            placeholders = ",".join(["%s"] * len(user["companies"]))
+            rows = conn.execute(
+                f"SELECT company, COUNT(*) as employees FROM employees "
+                f"WHERE company IN ({placeholders}) GROUP BY company ORDER BY company",
+                user["companies"],
+            ).fetchall()
+        return [dict(r) for r in rows]
     with get_conn() as conn:
         rows = conn.execute(
             "SELECT company, COUNT(*) as employees FROM employees "
@@ -227,6 +247,28 @@ def list_departments(company: str | None = None, user: dict = Depends(auth.get_c
         # and `.employees`, and 0 renders fine; the department detail
         # page fetches the real count once you open it.
         return [{"dept": d["dept"], "company": d["company"], "employees": 0} for d in depts]
+
+    if user["role"] == "hod":
+        allowed = user["companies"]
+        if company:
+            if company not in allowed:
+                raise HTTPException(403, "You don't have access to that company.")
+            allowed = [company]
+        if not allowed:
+            return []
+        # Grouped by (company, dept) together, not just dept -- an HOD
+        # granted more than one company could otherwise have same-named
+        # departments in different companies silently merged into one
+        # row with a combined count.
+        with get_conn() as conn:
+            placeholders = ",".join(["%s"] * len(allowed))
+            rows = conn.execute(
+                f"SELECT company, dept, COUNT(*) as employees FROM employees "
+                f"WHERE company IN ({placeholders}) GROUP BY company, dept ORDER BY company, dept",
+                allowed,
+            ).fetchall()
+        return [{"company": r["company"], "dept": r["dept"], "employees": r["employees"]} for r in rows]
+
     with get_conn() as conn:
         if company:
             rows = conn.execute(
@@ -341,28 +383,44 @@ def employee_report(emp_no: str, days: int = 365, user: dict = Depends(auth.get_
 def analytics(days: int = 90, dept: str | None = None, company: str | None = None, user: dict = Depends(auth.get_current_user)):
     cutoff = ac.cutoff(days)
 
-    # Managers are always scoped to their granted departments. If they
-    # pass a specific dept (drilling into one from their own list), it's
-    # validated against their grants and narrows the view to just that
-    # one department; otherwise the view aggregates across everything
-    # they're granted. Admins keep the original dept/company query-param
-    # behavior unchanged (scope stays None -- "no extra restriction").
+    # Managers are always scoped to their granted departments (dept_scope).
+    # If they pass a specific dept (drilling into one from their own
+    # list), it's validated against their grants and narrows to just that
+    # one; otherwise the view aggregates across everything they're
+    # granted. HODs are scoped to their granted companies (company_scope,
+    # every department within them); passing `company` narrows to one of
+    # their own companies. Admins keep the original dept/company
+    # query-param behavior unchanged (both scopes stay None).
     scope = auth.dept_scope_for(user)
+    cscope = auth.company_scope_for(user)
+
     if scope is not None and dept:
         auth.assert_department_access(user, dept, company)
         scope = [(company or "", dept)]
 
+    if cscope is not None and company:
+        if company not in cscope:
+            raise HTTPException(403, "You don't have access to that company.")
+        cscope = [company]
+
     base_params = [cutoff]
     if scope is not None:
         if not scope:
-            # Authenticated manager with no department grants yet --
-            # show nothing rather than erroring or falling back to "all".
             filter_clause = "AND 1=0"
         else:
             clause = " OR ".join(["(e.company = %s AND e.dept = %s)"] * len(scope))
             filter_clause = f"AND ({clause})"
             for c, d in scope:
                 base_params.extend([c or "", d])
+    elif cscope is not None:
+        if not cscope:
+            # Authenticated hod with no company grants yet -- show
+            # nothing rather than erroring or falling back to "all".
+            filter_clause = "AND 1=0"
+        else:
+            placeholders = ", ".join(["%s"] * len(cscope))
+            filter_clause = f"AND e.company IN ({placeholders})"
+            base_params.extend(cscope)
     else:
         # Built up rather than a single fixed clause, since dept and company
         # filters are independent -- either, both, or neither may be present.
@@ -463,7 +521,7 @@ def analytics(days: int = 90, dept: str | None = None, company: str | None = Non
             "scheduled": sched,
         })
 
-    all_emps = ac.employee_rows(days, dept, company, dept_scope=scope)
+    all_emps = ac.employee_rows(days, dept, company, dept_scope=scope, company_scope=cscope)
     dept_group = {}
     for e in all_emps:
         d = dept_group.setdefault(e["dept"], {"dept": e["dept"], "employees": 0, "late": 0, "early": 0,
@@ -518,8 +576,9 @@ class CreateUserRequest(BaseModel):
     username: str
     name: str
     password: str
-    role: str  # "admin" or "manager"
-    departments: list[DepartmentGrant] = []
+    role: str  # "admin", "hod", or "manager"
+    departments: list[DepartmentGrant] = []  # used when role == "manager"
+    companies: list[str] = []                # used when role == "hod"
 
 
 class UpdateUserRequest(BaseModel):
@@ -527,6 +586,7 @@ class UpdateUserRequest(BaseModel):
     role: str | None = None
     active: bool | None = None
     departments: list[DepartmentGrant] | None = None  # None = leave as-is, [] = revoke everything
+    companies: list[str] | None = None                 # same, for hod company grants
 
 
 class ResetPasswordRequest(BaseModel):
@@ -543,15 +603,28 @@ def _set_user_departments(conn, user_id: int, departments: list[DepartmentGrant]
         )
 
 
+def _set_user_companies(conn, user_id: int, companies: list[str]):
+    conn.execute("DELETE FROM user_company_access WHERE user_id = %s", (user_id,))
+    if companies:
+        conn.executemany(
+            "INSERT INTO user_company_access (user_id, company) VALUES (%s,%s) ON CONFLICT DO NOTHING",
+            [(user_id, c) for c in companies],
+        )
+
+
 def _user_out(conn, row) -> dict:
     departments = conn.execute(
         "SELECT company, dept FROM user_department_access WHERE user_id = %s ORDER BY company, dept",
         (row["id"],),
     ).fetchall()
+    companies = conn.execute(
+        "SELECT company FROM user_company_access WHERE user_id = %s ORDER BY company", (row["id"],)
+    ).fetchall()
     return {
         "id": row["id"], "username": row["username"], "name": row["name"],
         "role": row["role"], "active": row["active"], "createdAt": row["created_at"],
         "departments": [{"company": d["company"], "dept": d["dept"]} for d in departments],
+        "companies": [c["company"] for c in companies],
     }
 
 
@@ -564,8 +637,8 @@ def list_users(admin: dict = Depends(auth.require_admin)):
 
 @app.post("/api/users")
 def create_user(body: CreateUserRequest, admin: dict = Depends(auth.require_admin)):
-    if body.role not in ("admin", "manager"):
-        raise HTTPException(400, "role must be 'admin' or 'manager'")
+    if body.role not in ("admin", "hod", "manager"):
+        raise HTTPException(400, "role must be 'admin', 'hod', or 'manager'")
     if len(body.password) < 8:
         raise HTTPException(400, "Password must be at least 8 characters")
     with get_conn() as conn:
@@ -582,6 +655,8 @@ def create_user(body: CreateUserRequest, admin: dict = Depends(auth.require_admi
         cur.close()
         if body.role == "manager":
             _set_user_departments(conn, new_id, body.departments)
+        elif body.role == "hod":
+            _set_user_companies(conn, new_id, body.companies)
         row = conn.execute("SELECT * FROM users WHERE id = %s", (new_id,)).fetchone()
         result = _user_out(conn, row)
     logger.info("Admin %s created user %r (role=%s)", admin["username"], body.username, body.role)
@@ -595,11 +670,11 @@ def update_user(user_id: int, body: UpdateUserRequest, admin: dict = Depends(aut
         if not row:
             raise HTTPException(404, "User not found")
 
-        if body.role is not None and body.role not in ("admin", "manager"):
-            raise HTTPException(400, "role must be 'admin' or 'manager'")
+        if body.role is not None and body.role not in ("admin", "hod", "manager"):
+            raise HTTPException(400, "role must be 'admin', 'hod', or 'manager'")
         if body.active is False and row["id"] == admin["id"]:
             raise HTTPException(400, "You can't deactivate your own account")
-        if body.role == "manager" and row["id"] == admin["id"] and row["role"] == "admin":
+        if body.role is not None and body.role != "admin" and row["id"] == admin["id"] and row["role"] == "admin":
             raise HTTPException(400, "You can't demote your own account -- have another admin do it")
 
         updates, params = [], []
@@ -616,8 +691,20 @@ def update_user(user_id: int, body: UpdateUserRequest, admin: dict = Depends(aut
             params.append(user_id)
             conn.execute(f"UPDATE users SET {', '.join(updates)} WHERE id = %s", params)
 
-        if body.departments is not None:
+        # Grants are cleared for whichever role no longer applies (so an
+        # old manager's department grants don't linger unused after
+        # they're promoted to hod, for example) and only rewritten when
+        # the caller actually provided a new list for the role that's in
+        # effect after this update.
+        effective_role = body.role if body.role is not None else row["role"]
+        if effective_role != "manager":
+            _set_user_departments(conn, user_id, [])
+        elif body.departments is not None:
             _set_user_departments(conn, user_id, body.departments)
+        if effective_role != "hod":
+            _set_user_companies(conn, user_id, [])
+        elif body.companies is not None:
+            _set_user_companies(conn, user_id, body.companies)
 
         row = conn.execute("SELECT * FROM users WHERE id = %s", (user_id,)).fetchone()
         result = _user_out(conn, row)

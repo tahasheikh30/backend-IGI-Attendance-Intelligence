@@ -72,6 +72,63 @@ CREATE TABLE IF NOT EXISTS upload_batches (
 CREATE INDEX IF NOT EXISTS idx_attendance_date ON attendance(date);
 CREATE INDEX IF NOT EXISTS idx_attendance_emp ON attendance(emp_no);
 CREATE INDEX IF NOT EXISTS idx_employees_company ON employees(company);
+
+-- Multi-user accounts with RBAC, replacing the old single shared
+-- HR_USERNAME/HR_PASSWORD_HASH login. Three roles:
+--   admin   -- HR staff. Full access to every company/department, can
+--              upload/delete attendance data, and manage other accounts.
+--   hod     -- Head of Department for one (or more) whole companies --
+--              sees every department within their granted company/ies,
+--              including ones added later, without needing each one
+--              re-granted individually. Scope lives in
+--              user_company_access below.
+--   manager -- Department managers. Read-only, and only within whichever
+--              specific (company, dept) pairs are listed for them in
+--              user_department_access. A manager or hod with no grant
+--              rows is authenticated but can't see any attendance data --
+--              access has to be explicitly granted by an admin, never
+--              inferred.
+-- There's no seed row here on purpose: the very first admin has to be
+-- created directly against the database (see bootstrap_admin.py) since
+-- there's no admin yet to use the in-app "create user" panel.
+CREATE TABLE IF NOT EXISTS users (
+    id SERIAL PRIMARY KEY,
+    username TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'manager' CHECK (role IN ('admin', 'hod', 'manager')),
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TEXT NOT NULL
+);
+
+-- Migration: the role CHECK originally only allowed 'admin'/'manager' --
+-- widen it to include 'hod'. DROP/ADD IF EXISTS makes this safe to run on
+-- every startup, same as the ADD COLUMN pattern used elsewhere in this
+-- file: a no-op once already applied to a given database. "users_role_check"
+-- is Postgres' default auto-generated name for an unnamed column CHECK.
+ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check;
+ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('admin', 'hod', 'manager'));
+
+-- Which whole companies an HOD can see every department of.
+CREATE TABLE IF NOT EXISTS user_company_access (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    company TEXT NOT NULL,
+    PRIMARY KEY (user_id, company)
+);
+CREATE INDEX IF NOT EXISTS idx_user_company_access_user ON user_company_access(user_id);
+
+-- Which specific (company, dept) pairs a manager can see. Company is
+-- part of the key (not just dept) because department names aren't
+-- guaranteed unique across companies -- see analytics_core.py's
+-- employee_rows for the same reasoning applied to querying.
+CREATE TABLE IF NOT EXISTS user_department_access (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    company TEXT NOT NULL DEFAULT '',
+    dept TEXT NOT NULL,
+    PRIMARY KEY (user_id, company, dept)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_dept_access_user ON user_department_access(user_id);
 """
 # Note on `date` staying TEXT: ISO 'yyyy-mm-dd' strings sort and compare
 # identically to a real DATE column for everything this app does (range
