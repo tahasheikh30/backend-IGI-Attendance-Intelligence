@@ -204,8 +204,12 @@ def overview(days: int = 30, company: str | None = None, user: dict = Depends(au
     # score (descending) from score_anomalies, so the worst cases lead.
     flagged_employees = [e for e in emps if e["flagged"]]
 
+    # Every punctual employee, not a top-10 slice -- same reasoning as
+    # flagged_employees above: the frontend table scrolls, so there's no
+    # need to truncate here and silently hide most of the 61-vs-10
+    # mismatch that used to show up between kpis.punctual and this list.
     return {"kpis": kpis, "departments": dept_summary, "flaggedEmployees": flagged_employees,
-            "topPunctual": sorted((e for e in emps if e["punctual"]), key=lambda e: -e["scheduled"])[:10],
+            "topPunctual": sorted((e for e in emps if e["punctual"]), key=lambda e: -e["scheduled"]),
             "windowDays": days, "company": company}
 
 
