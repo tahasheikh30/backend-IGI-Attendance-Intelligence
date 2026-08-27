@@ -283,6 +283,27 @@ def list_departments(company: str | None = None, user: dict = Depends(auth.get_c
     return [dict(r) for r in rows]
 
 
+@app.get("/api/departments/all")
+def list_all_departments(admin: dict = Depends(auth.require_admin)):
+    """Every distinct (company, dept) pair with a headcount -- used by the
+    admin panel's department-grant picker when creating/editing a manager.
+    Unlike GET /api/departments, this always groups by company AND dept
+    together so same-named departments in different companies show up as
+    distinct, selectable rows.
+
+    Registered here, ahead of GET /api/departments/{dept}, on purpose:
+    FastAPI matches routes in registration order, and {dept} is a path
+    parameter that would otherwise greedily match the literal segment
+    "all" first, shadowing this route entirely and turning every request
+    here into a 404 department lookup for a department named "all"."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT company, dept, COUNT(*) as employees FROM employees "
+            "GROUP BY company, dept ORDER BY company, dept"
+        ).fetchall()
+    return [{"company": r["company"] or "", "dept": r["dept"], "employees": r["employees"]} for r in rows]
+
+
 @app.get("/api/departments/{dept}")
 def department_detail(dept: str, days: int = 30, company: str | None = None, user: dict = Depends(auth.get_current_user)):
     # company is optional so old links without it still work for admins,
@@ -740,17 +761,3 @@ def delete_user(user_id: int, admin: dict = Depends(auth.require_admin)):
     logger.info("Admin %s deleted user id=%s", admin["username"], user_id)
     return {"deleted": user_id}
 
-
-@app.get("/api/departments/all")
-def list_all_departments(admin: dict = Depends(auth.require_admin)):
-    """Every distinct (company, dept) pair with a headcount -- used by the
-    admin panel's department-grant picker when creating/editing a manager.
-    Unlike GET /api/departments, this always groups by company AND dept
-    together so same-named departments in different companies show up as
-    distinct, selectable rows."""
-    with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT company, dept, COUNT(*) as employees FROM employees "
-            "GROUP BY company, dept ORDER BY company, dept"
-        ).fetchall()
-    return [{"company": r["company"] or "", "dept": r["dept"], "employees": r["employees"]} for r in rows]
