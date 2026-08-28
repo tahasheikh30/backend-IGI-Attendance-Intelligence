@@ -348,6 +348,54 @@ def department_report(dept: str, days: int = 30, company: str | None = None, use
     )
 
 
+@app.get("/api/employees/search")
+def search_employees(q: str = "", user: dict = Depends(auth.get_current_user)):
+    """Looks up employees by name or employee number, across every
+    department the caller can see -- not just whatever department/company
+    is currently selected in the navbar. Powers the navbar search field.
+
+    Scoped the same way as everywhere else: admins search everyone,
+    managers only within their exact (company, dept) grants, HODs only
+    within their granted companies. Registered ahead of
+    GET /api/employees/{emp_no} on purpose -- see /api/departments/all
+    above for why route registration order matters here.
+    """
+    q = q.strip()
+    if len(q) < 2:
+        # Too short to be a useful match and would otherwise return a huge
+        # unscoped-feeling list on every keystroke -- require at least 2
+        # characters before hitting the database.
+        return []
+
+    like = f"%{q}%"
+    where = "(name ILIKE %s OR emp_no ILIKE %s)"
+    params = [like, like]
+
+    scope = auth.dept_scope_for(user)
+    cscope = auth.company_scope_for(user)
+    if scope is not None:
+        if not scope:
+            return []
+        clause = " OR ".join(["(company = %s AND dept = %s)"] * len(scope))
+        where += f" AND ({clause})"
+        for c, d in scope:
+            params.extend([c or "", d])
+    elif cscope is not None:
+        if not cscope:
+            return []
+        placeholders = ", ".join(["%s"] * len(cscope))
+        where += f" AND company IN ({placeholders})"
+        params.extend(cscope)
+
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT emp_no, name, dept, company FROM employees WHERE {where} "
+            f"ORDER BY name LIMIT 15",
+            params,
+        ).fetchall()
+    return [{"empNo": r["emp_no"], "name": r["name"], "dept": r["dept"], "company": r["company"]} for r in rows]
+
+
 @app.get("/api/employees/{emp_no}")
 def employee_detail(emp_no: str, days: int = 365, user: dict = Depends(auth.get_current_user)):
     cutoff = ac.cutoff(days)
