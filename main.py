@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from db import init_db, get_conn
 from ingest import ingest_file
 import analytics_core as ac
+import periods as period_lib
 import reports
 import auth
 from security import SecurityHeadersMiddleware, RateLimitMiddleware
@@ -144,14 +145,30 @@ def delete_upload(batch_id: int, user: dict = Depends(auth.require_admin)):
     return {"deleted": batch_id, "attendance_rows_deleted": attendance_deleted}
 
 
+@app.get("/api/periods")
+def list_periods(user: dict = Depends(auth.get_current_user)):
+    """Recent 19th-18th company periods, most recent (current, possibly
+    still in progress) first -- powers the period picker dropdown as an
+    alternative to the rolling day-count chips. Open to any logged-in
+    user since the periods themselves (unlike the data inside them)
+    aren't scoped -- everyone picks from the same calendar."""
+    return period_lib.list_periods()
+
+
 @app.get("/api/overview")
-def overview(days: int = 30, company: str | None = None, user: dict = Depends(auth.get_current_user)):
+def overview(days: int = 30, period: str | None = None, company: str | None = None,
+             user: dict = Depends(auth.get_current_user)):
     # Admins can filter by company via the query param as before.
     # Managers are always scoped to exactly their granted departments
     # (dept_scope), ignoring `company` -- there's no company switcher in
     # their UI. HODs are scoped to their granted companies (company_scope,
     # every department within them); if they also pass `company`, it must
     # be one of their own and narrows the view to just that company.
+    #
+    # `period` (a 'YYYY-MM' 19th-18th company period) is an alternative to
+    # `days` -- resolve_window() turns whichever was given into the same
+    # {start, end} shape every query downstream filters on.
+    window = ac.resolve_window(days, period)
     scope = auth.dept_scope_for(user)
     cscope = auth.company_scope_for(user)
     if cscope is not None and company:
@@ -160,7 +177,8 @@ def overview(days: int = 30, company: str | None = None, user: dict = Depends(au
         cscope = [company]
     plain_company_filter = company if (scope is None and cscope is None) else None
     emps = ac.score_anomalies(
-        ac.employee_rows(days, company=plain_company_filter, dept_scope=scope, company_scope=cscope)
+        ac.employee_rows(window["start"], window["end"], company=plain_company_filter,
+                          dept_scope=scope, company_scope=cscope)
     )
     depts = {}
     for e in emps:
@@ -210,7 +228,8 @@ def overview(days: int = 30, company: str | None = None, user: dict = Depends(au
     # mismatch that used to show up between kpis.punctual and this list.
     return {"kpis": kpis, "departments": dept_summary, "flaggedEmployees": flagged_employees,
             "topPunctual": sorted((e for e in emps if e["punctual"]), key=lambda e: -e["scheduled"]),
-            "windowDays": days, "company": company}
+            "windowDays": window["days"], "period": window["period"], "windowLabel": window["label"],
+            "company": company}
 
 
 @app.get("/api/companies")
@@ -309,14 +328,16 @@ def list_all_departments(admin: dict = Depends(auth.require_admin)):
 
 
 @app.get("/api/departments/{dept}")
-def department_detail(dept: str, days: int = 30, company: str | None = None, user: dict = Depends(auth.get_current_user)):
+def department_detail(dept: str, days: int = 30, period: str | None = None, company: str | None = None,
+                       user: dict = Depends(auth.get_current_user)):
     # company is optional so old links without it still work for admins,
     # but when a company IS selected (dept names aren't guaranteed unique
     # across companies) this keeps the drill-down scoped to that company
     # instead of silently pooling in a same-named department from another
     # company. Managers must always match one of their explicit grants.
     auth.assert_department_access(user, dept, company)
-    emps = ac.score_anomalies(ac.employee_rows(days, dept, company))
+    window = ac.resolve_window(days, period)
+    emps = ac.score_anomalies(ac.employee_rows(window["start"], window["end"], dept, company))
     if not emps:
         raise HTTPException(404, f"No data for department '{dept}' in this window")
     n = len(emps)
@@ -331,16 +352,19 @@ def department_detail(dept: str, days: int = 30, company: str | None = None, use
         "shortShiftTotal": sum(e["shortShift"] for e in emps),
         "lateWithOtTotal": sum(e["lateWithOt"] for e in emps),
     }
-    return {"dept": dept, "company": company, "kpis": kpis, "employees": emps, "windowDays": days}
+    return {"dept": dept, "company": company, "kpis": kpis, "employees": emps,
+            "windowDays": window["days"], "period": window["period"], "windowLabel": window["label"]}
 
 
 @app.get("/api/departments/{dept}/report")
-def department_report(dept: str, days: int = 30, company: str | None = None, user: dict = Depends(auth.get_current_user)):
+def department_report(dept: str, days: int = 30, period: str | None = None, company: str | None = None,
+                       user: dict = Depends(auth.get_current_user)):
     auth.assert_department_access(user, dept, company)
-    emps = ac.score_anomalies(ac.employee_rows(days, dept, company))
+    window = ac.resolve_window(days, period)
+    emps = ac.score_anomalies(ac.employee_rows(window["start"], window["end"], dept, company))
     if not emps:
         raise HTTPException(404, f"No data for department '{dept}' in this window")
-    pdf_bytes = reports.generate_department_report(dept, days, emps, company=company)
+    pdf_bytes = reports.generate_department_report(dept, window, emps, company=company)
     safe_name = "".join(c if c.isalnum() else "_" for c in (f"{company}_{dept}" if company else dept))
     return Response(
         content=pdf_bytes, media_type="application/pdf",
@@ -397,8 +421,9 @@ def search_employees(q: str = "", user: dict = Depends(auth.get_current_user)):
 
 
 @app.get("/api/employees/{emp_no}")
-def employee_detail(emp_no: str, days: int = 365, user: dict = Depends(auth.get_current_user)):
-    cutoff = ac.cutoff(days)
+def employee_detail(emp_no: str, days: int = 365, period: str | None = None,
+                     user: dict = Depends(auth.get_current_user)):
+    window = ac.resolve_window(days, period)
     with get_conn() as conn:
         emp = conn.execute("SELECT * FROM employees WHERE emp_no = %s", (emp_no,)).fetchone()
         if not emp:
@@ -409,12 +434,18 @@ def employee_detail(emp_no: str, days: int = 365, user: dict = Depends(auth.get_
         auth.assert_department_access(user, emp["dept"], emp["company"])
         daily = conn.execute(
             "SELECT date, day_name, shift, time_in, time_out, late_min, early_min, ot_min, code, remarks "
-            "FROM attendance WHERE emp_no = %s AND date >= %s ORDER BY date", (emp_no, cutoff)
+            "FROM attendance WHERE emp_no = %s AND date >= %s AND date <= %s ORDER BY date",
+            (emp_no, window["start"], window["end"]),
         ).fetchall()
 
-    stats_row = ac.score_anomalies(ac.employee_rows(days, emp["dept"]))
+    stats_row = ac.score_anomalies(ac.employee_rows(window["start"], window["end"], emp["dept"]))
     my_stats = next((e for e in stats_row if e["empNo"] == emp_no), None)
-    weekly_hours = ac.employee_weekly_hours(emp_no, days)
+    # Fixed 19th-anchored weekly chunks when the window came from a company
+    # period, real ISO weeks otherwise -- see employee_weekly_hours.
+    weekly_hours = ac.employee_weekly_hours(
+        emp_no, window["start"], window["end"],
+        period_anchor=window["start"] if window["period"] else None,
+    )
 
     return {
         "empNo": emp_no, "name": emp["name"], "dept": emp["dept"], "grade": emp["grade"],
@@ -422,29 +453,35 @@ def employee_detail(emp_no: str, days: int = 365, user: dict = Depends(auth.get_
         "stats": my_stats,
         "days": [dict(d) for d in daily],
         "weeklyHours": weekly_hours,
+        "windowDays": window["days"], "period": window["period"], "windowLabel": window["label"],
     }
 
 
 @app.get("/api/employees/{emp_no}/report")
-def employee_report(emp_no: str, days: int = 365, user: dict = Depends(auth.get_current_user)):
+def employee_report(emp_no: str, days: int = 365, period: str | None = None,
+                     user: dict = Depends(auth.get_current_user)):
+    window = ac.resolve_window(days, period)
     with get_conn() as conn:
         emp = conn.execute("SELECT * FROM employees WHERE emp_no = %s", (emp_no,)).fetchone()
         if not emp:
             raise HTTPException(404, "Employee not found")
         auth.assert_department_access(user, emp["dept"], emp["company"])
-        cutoff = ac.cutoff(days)
         daily = conn.execute(
             "SELECT date, day_name, shift, time_in, time_out, late_min, early_min, ot_min, code, remarks "
-            "FROM attendance WHERE emp_no = %s AND date >= %s ORDER BY date", (emp_no, cutoff)
+            "FROM attendance WHERE emp_no = %s AND date >= %s AND date <= %s ORDER BY date",
+            (emp_no, window["start"], window["end"]),
         ).fetchall()
 
-    stats_row = ac.score_anomalies(ac.employee_rows(days, emp["dept"]))
+    stats_row = ac.score_anomalies(ac.employee_rows(window["start"], window["end"], emp["dept"]))
     my_stats = next((e for e in stats_row if e["empNo"] == emp_no), None)
     if not my_stats:
         raise HTTPException(404, "No attendance data for this employee in this window")
-    weekly_hours = ac.employee_weekly_hours(emp_no, days)
+    weekly_hours = ac.employee_weekly_hours(
+        emp_no, window["start"], window["end"],
+        period_anchor=window["start"] if window["period"] else None,
+    )
 
-    pdf_bytes = reports.generate_employee_report(dict(emp), my_stats, [dict(d) for d in daily], days, weekly_hours)
+    pdf_bytes = reports.generate_employee_report(dict(emp), my_stats, [dict(d) for d in daily], window, weekly_hours)
     safe_name = "".join(c if c.isalnum() else "_" for c in emp["name"])
     return Response(
         content=pdf_bytes, media_type="application/pdf",
@@ -453,8 +490,9 @@ def employee_report(emp_no: str, days: int = 365, user: dict = Depends(auth.get_
 
 
 @app.get("/api/analytics")
-def analytics(days: int = 90, dept: str | None = None, company: str | None = None, user: dict = Depends(auth.get_current_user)):
-    cutoff = ac.cutoff(days)
+def analytics(days: int = 90, period: str | None = None, dept: str | None = None,
+              company: str | None = None, user: dict = Depends(auth.get_current_user)):
+    window = ac.resolve_window(days, period)
 
     # Managers are always scoped to their granted departments (dept_scope).
     # If they pass a specific dept (drilling into one from their own
@@ -476,7 +514,12 @@ def analytics(days: int = 90, dept: str | None = None, company: str | None = Non
             raise HTTPException(403, "You don't have access to that company.")
         cscope = [company]
 
-    base_params = [cutoff]
+    # scope_params holds only the dept/company scoping params -- the date
+    # range is no longer folded in here, since (unlike the old single
+    # `cutoff`) the weekly query below needs a different, longer params
+    # tuple than the others when it's grouping by fixed period-anchored
+    # chunks instead of ISO weeks.
+    scope_params = []
     if scope is not None:
         if not scope:
             filter_clause = "AND 1=0"
@@ -484,7 +527,7 @@ def analytics(days: int = 90, dept: str | None = None, company: str | None = Non
             clause = " OR ".join(["(e.company = %s AND e.dept = %s)"] * len(scope))
             filter_clause = f"AND ({clause})"
             for c, d in scope:
-                base_params.extend([c or "", d])
+                scope_params.extend([c or "", d])
     elif cscope is not None:
         if not cscope:
             # Authenticated hod with no company grants yet -- show
@@ -493,34 +536,54 @@ def analytics(days: int = 90, dept: str | None = None, company: str | None = Non
         else:
             placeholders = ", ".join(["%s"] * len(cscope))
             filter_clause = f"AND e.company IN ({placeholders})"
-            base_params.extend(cscope)
+            scope_params.extend(cscope)
     else:
         # Built up rather than a single fixed clause, since dept and company
         # filters are independent -- either, both, or neither may be present.
         filters = []
         if dept:
             filters.append("AND e.dept = %s")
-            base_params.append(dept)
+            scope_params.append(dept)
         if company:
             filters.append("AND e.company = %s")
-            base_params.append(company)
+            scope_params.append(company)
         filter_clause = " ".join(filters)
-    base_params = tuple(base_params)
+    scope_params = tuple(scope_params)
+    range_params = (window["start"], window["end"]) + scope_params
 
     with get_conn() as conn:
-        weekly = conn.execute(f"""
-            SELECT to_char(a.date::date, 'IYYY-IW') AS wk, MIN(a.date) AS week_start,
-                SUM(CASE WHEN a.code NOT IN ('R','H') THEN 1 ELSE 0 END) AS scheduled,
-                SUM(CASE WHEN a.code='L' THEN 1 ELSE 0 END) AS late,
-                -- early_min > 0, not code='E' -- see analytics_core.py's
-                -- EMP_AGG_SQL comment for why code='E' undercounts.
-                SUM(CASE WHEN a.early_min > 0 THEN 1 ELSE 0 END) AS early,
-                SUM(CASE WHEN a.code='M' THEN 1 ELSE 0 END) AS missing,
-                SUM(a.ot_min) AS ot_min_total
-            FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
-            WHERE a.date >= %s {filter_clause}
-            GROUP BY wk ORDER BY wk
-        """, base_params).fetchall()
+        # Weekly trend: grouped by fixed 7-day chunks counted from the
+        # period's own start (the 19th) when a company period is active,
+        # matching how "week 1 / week 2 / ..." is understood for payroll
+        # purposes -- otherwise (a rolling day-count window) grouped by
+        # real ISO calendar weeks, unchanged from before.
+        if window["period"]:
+            weekly_params = (window["start"],) + range_params
+            weekly = conn.execute(f"""
+                SELECT ((a.date::date - %s::date) / 7) AS wk, MIN(a.date) AS week_start,
+                    SUM(CASE WHEN a.code NOT IN ('R','H') THEN 1 ELSE 0 END) AS scheduled,
+                    SUM(CASE WHEN a.code='L' THEN 1 ELSE 0 END) AS late,
+                    SUM(CASE WHEN a.early_min > 0 THEN 1 ELSE 0 END) AS early,
+                    SUM(CASE WHEN a.code='M' THEN 1 ELSE 0 END) AS missing,
+                    SUM(a.ot_min) AS ot_min_total
+                FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
+                WHERE a.date >= %s AND a.date <= %s {filter_clause}
+                GROUP BY wk ORDER BY wk
+            """, weekly_params).fetchall()
+        else:
+            weekly = conn.execute(f"""
+                SELECT to_char(a.date::date, 'IYYY-IW') AS wk, MIN(a.date) AS week_start,
+                    SUM(CASE WHEN a.code NOT IN ('R','H') THEN 1 ELSE 0 END) AS scheduled,
+                    SUM(CASE WHEN a.code='L' THEN 1 ELSE 0 END) AS late,
+                    -- early_min > 0, not code='E' -- see analytics_core.py's
+                    -- EMP_AGG_SQL comment for why code='E' undercounts.
+                    SUM(CASE WHEN a.early_min > 0 THEN 1 ELSE 0 END) AS early,
+                    SUM(CASE WHEN a.code='M' THEN 1 ELSE 0 END) AS missing,
+                    SUM(a.ot_min) AS ot_min_total
+                FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
+                WHERE a.date >= %s AND a.date <= %s {filter_clause}
+                GROUP BY wk ORDER BY wk
+            """, range_params).fetchall()
 
         dow = conn.execute(f"""
             SELECT a.day_name AS day,
@@ -528,23 +591,23 @@ def analytics(days: int = 90, dept: str | None = None, company: str | None = Non
                 SUM(CASE WHEN a.code='L' THEN 1 ELSE 0 END) AS late,
                 SUM(CASE WHEN a.early_min > 0 THEN 1 ELSE 0 END) AS early
             FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
-            WHERE a.date >= %s {filter_clause} AND a.day_name IS NOT NULL
+            WHERE a.date >= %s AND a.date <= %s {filter_clause} AND a.day_name IS NOT NULL
             GROUP BY a.day_name
-        """, base_params).fetchall()
+        """, range_params).fetchall()
 
         late_dist = conn.execute(f"""
             SELECT a.late_min FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
-            WHERE a.date >= %s {filter_clause} AND a.code = 'L'
-        """, base_params).fetchall()
+            WHERE a.date >= %s AND a.date <= %s {filter_clause} AND a.code = 'L'
+        """, range_params).fetchall()
 
         daily = conn.execute(f"""
             SELECT a.date,
                 SUM(CASE WHEN a.code NOT IN ('R','H') THEN 1 ELSE 0 END) AS scheduled,
                 SUM(CASE WHEN a.code='L' THEN 1 ELSE 0 END) AS late
             FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
-            WHERE a.date >= %s {filter_clause}
+            WHERE a.date >= %s AND a.date <= %s {filter_clause}
             GROUP BY a.date ORDER BY a.date
-        """, base_params).fetchall()
+        """, range_params).fetchall()
 
     weekly_trend = []
     for r in weekly:
@@ -594,7 +657,7 @@ def analytics(days: int = 90, dept: str | None = None, company: str | None = Non
             "scheduled": sched,
         })
 
-    all_emps = ac.employee_rows(days, dept, company, dept_scope=scope, company_scope=cscope)
+    all_emps = ac.employee_rows(window["start"], window["end"], dept, company, dept_scope=scope, company_scope=cscope)
     dept_group = {}
     for e in all_emps:
         d = dept_group.setdefault(e["dept"], {"dept": e["dept"], "employees": 0, "late": 0, "early": 0,
@@ -621,7 +684,9 @@ def analytics(days: int = 90, dept: str | None = None, company: str | None = Non
     needs_attention = sorted(eligible, key=lambda e: (-e["latePct"], -e["missing"]))[:5]
 
     return {
-        "windowDays": days,
+        "windowDays": window["days"],
+        "period": window["period"],
+        "windowLabel": window["label"],
         "company": company,
         "weeklyTrend": weekly_trend,
         "dayOfWeek": day_of_week,

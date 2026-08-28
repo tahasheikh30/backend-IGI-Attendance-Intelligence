@@ -7,6 +7,7 @@ importing each other.
 
 import datetime
 from db import get_conn, RETENTION_DAYS
+import periods as period_lib
 
 WEEKDAY_ORDER = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
@@ -34,7 +35,7 @@ EMP_AGG_SQL = """
         -- situation from a short shift, worth telling apart from it.
         SUM(CASE WHEN a.late_min > 0 AND a.ot_min > 0 THEN 1 ELSE 0 END) AS late_with_ot
     FROM attendance a JOIN employees e ON e.emp_no = a.emp_no
-    WHERE a.date >= %s
+    WHERE a.date >= %s AND a.date <= %s
     {extra_filter}
     GROUP BY e.emp_no
 """
@@ -45,10 +46,45 @@ def cutoff(days: int) -> str:
     return (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
 
 
-def employee_rows(days: int, dept: str | None = None, company: str | None = None,
+def resolve_window(days: int | None = None, period: str | None = None) -> dict:
+    """
+    The single place that turns either a rolling day-count OR an explicit
+    19th-18th company period into a concrete {start, end} date range --
+    every query and PDF report filters on that range, never on `days` or
+    `period` directly, so both selection modes always produce identical
+    results for the same underlying dates. `period` wins when both are
+    given, since they're alternative ways to pick a window, not additive.
+
+    Returns {start, end, period, days, label}:
+      - period-mode: period is the 'YYYY-MM' key, days is None.
+      - day-count mode (default): days is the resolved int, period is None.
+    `label` is a human-readable description for display in the UI/reports.
+    """
+    if period:
+        start, end = period_lib.period_bounds(period)
+        return {
+            "start": start, "end": end,
+            "period": period, "days": None,
+            "label": period_lib.period_label(period),
+        }
+    days = days or 30
+    end = datetime.date.today().isoformat()
+    start = cutoff(days)
+    return {
+        "start": start, "end": end,
+        "period": None, "days": days,
+        "label": f"Last {days} days",
+    }
+
+
+def employee_rows(start: str, end: str, dept: str | None = None, company: str | None = None,
                    dept_scope: list[tuple[str, str]] | None = None,
                    company_scope: list[str] | None = None):
     """
+    start/end: ISO date range (inclusive) to aggregate over -- from
+    resolve_window(), whether that came from a day-count or a company
+    period.
+
     dept/company: the existing single-department, single-company filters
     used by admin-facing drill-downs (department page, employee page).
 
@@ -67,8 +103,7 @@ def employee_rows(days: int, dept: str | None = None, company: str | None = None
     construction, since a user's role determines exactly which one (if
     either) is non-None.
     """
-    cut = cutoff(days)
-    params = [cut]
+    params = [start, end]
 
     if dept_scope is not None:
         if not dept_scope:
@@ -125,17 +160,22 @@ def employee_rows(days: int, dept: str | None = None, company: str | None = None
     return out
 
 
-# Per-employee, per-ISO-week total time spent in office, derived from
+# Per-employee, per-week total time spent in office, derived from
 # time_in/time_out on each day actually worked (excludes rest days,
 # holidays, leave, and missing punches -- there's no in/out to measure on
 # those). A day whose time_out clock value is earlier than time_in is
 # treated as spanning midnight (+24h) rather than as negative hours.
-WEEKLY_HOURS_SQL = """
-    SELECT
-        to_char(a.date::date, 'IYYY-IW') AS wk,
-        MIN(a.date::date) AS week_start,
-        MAX(a.date::date) AS week_end,
-        COUNT(*) AS days_present,
+#
+# Two grouping variants, chosen by whether the caller is inside a company
+# period or an ordinary rolling day-count window (see employee_weekly_hours):
+#   - WEEKLY_HOURS_SQL: real ISO calendar weeks (Mon-Sun) -- unchanged
+#     behavior for the day-count window.
+#   - WEEKLY_HOURS_SQL_PERIOD: fixed 7-day chunks counted from the
+#     period's own start date (the 19th) -- 19-25, 26-1, ... -- since the
+#     company's pay period doesn't line up with ISO weeks and "week 1"
+#     of a period should always mean "the first 7 days of the period",
+#     not whatever the ISO calendar happens to call that week.
+_TOTAL_HOURS_EXPR = """
         SUM(
             EXTRACT(EPOCH FROM (
                 CASE WHEN a.time_out::time < a.time_in::time
@@ -144,8 +184,32 @@ WEEKLY_HOURS_SQL = """
                 - a.time_in::time
             )) / 3600.0
         ) AS total_hours
+"""
+
+WEEKLY_HOURS_SQL = f"""
+    SELECT
+        to_char(a.date::date, 'IYYY-IW') AS wk,
+        MIN(a.date::date) AS week_start,
+        MAX(a.date::date) AS week_end,
+        COUNT(*) AS days_present,
+        {_TOTAL_HOURS_EXPR}
     FROM attendance a
-    WHERE a.emp_no = %s AND a.date >= %s
+    WHERE a.emp_no = %s AND a.date >= %s AND a.date <= %s
+      AND a.code NOT IN ('R', 'H', 'V', 'M')
+      AND a.time_in IS NOT NULL AND a.time_out IS NOT NULL
+    GROUP BY wk
+    ORDER BY wk
+"""
+
+WEEKLY_HOURS_SQL_PERIOD = f"""
+    SELECT
+        ((a.date::date - %s::date) / 7) AS wk,
+        MIN(a.date::date) AS week_start,
+        MAX(a.date::date) AS week_end,
+        COUNT(*) AS days_present,
+        {_TOTAL_HOURS_EXPR}
+    FROM attendance a
+    WHERE a.emp_no = %s AND a.date >= %s AND a.date <= %s
       AND a.code NOT IN ('R', 'H', 'V', 'M')
       AND a.time_in IS NOT NULL AND a.time_out IS NOT NULL
     GROUP BY wk
@@ -153,14 +217,21 @@ WEEKLY_HOURS_SQL = """
 """
 
 
-def employee_weekly_hours(emp_no: str, days: int):
-    """Returns one row per ISO week the employee has clocked in/out data
-    for, most recent last: {weekStart, weekEnd, daysPresent, totalHours,
+def employee_weekly_hours(emp_no: str, start: str, end: str, period_anchor: str | None = None):
+    """Returns one row per week the employee has clocked in/out data for,
+    most recent last: {weekStart, weekEnd, daysPresent, totalHours,
     avgHoursPerDay}. Used both by the employee drawer and the employee
-    PDF report so they always show the same numbers."""
-    cut = cutoff(days)
+    PDF report so they always show the same numbers.
+
+    period_anchor: pass the period's start date (its 19th) to switch to
+    fixed 19th-anchored 7-day chunks instead of real ISO weeks -- i.e.
+    whenever the caller resolved its window from a company period rather
+    than a day-count. None (the default) keeps ordinary ISO weeks."""
     with get_conn() as conn:
-        rows = conn.execute(WEEKLY_HOURS_SQL, (emp_no, cut)).fetchall()
+        if period_anchor:
+            rows = conn.execute(WEEKLY_HOURS_SQL_PERIOD, (period_anchor, emp_no, start, end)).fetchall()
+        else:
+            rows = conn.execute(WEEKLY_HOURS_SQL, (emp_no, start, end)).fetchall()
 
     out = []
     for r in rows:
