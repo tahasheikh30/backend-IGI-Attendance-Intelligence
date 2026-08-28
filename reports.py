@@ -16,6 +16,18 @@ Two entry points:
 import datetime
 import io
 import os
+# ReportLab's Paragraph flowable parses its text as a small XML/HTML-like
+# markup language (<b>, <font>, <a href>, <img src>, ...). Any value that
+# reaches Paragraph() has to be escaped first if it didn't originate as a
+# fixed string literal in this file -- otherwise a name/department/company
+# value coming from an uploaded attendance export (or a query param on the
+# report routes) could inject markup, break rendering, or -- via <img
+# src="http://...">  -- make this server fetch an attacker-controlled URL
+# while building the PDF. Table cells built from plain strings elsewhere in
+# this module are NOT affected (Table draws plain-string cells as literal
+# text, it does not run them through the Paragraph markup parser) -- only
+# values passed into Paragraph(...) need this.
+from xml.sax.saxutils import escape as _esc
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
@@ -117,7 +129,11 @@ def _header_flow(title, subtitle):
 def _kpi_table(pairs):
     """pairs: list of (label, value) tuples rendered as a clean 2-col grid,
     label first then the bold value."""
-    rows = [[Paragraph(l, STYLE_NOTE), Paragraph(f"<b>{v}</b>", STYLE_BODY)] for l, v in pairs]
+    # Callers currently only ever pass static labels and numeric/computed
+    # values here, but escape defensively anyway so a future caller can't
+    # silently reintroduce a Paragraph markup injection by passing through
+    # an uploaded/user-controlled string.
+    rows = [[Paragraph(l, STYLE_NOTE), Paragraph(f"<b>{_esc(str(v))}</b>", STYLE_BODY)] for l, v in pairs]
     t = Table(rows, colWidths=[None, None])
     t.setStyle(TableStyle([
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
@@ -238,7 +254,10 @@ def generate_department_report(dept: str, days: int, emps: list[dict], company: 
     generated = datetime.datetime.now().strftime("%d %b %Y, %H:%M")
     # Company prefix disambiguates a department name that isn't guaranteed
     # unique across companies (e.g. two companies both having "Finance").
-    title = f"Attendance Report - {company} · {dept}" if company else f"Attendance Report - {dept}"
+    # dept/company are escaped before going into the Paragraph title below --
+    # see the module-level comment on _esc for why.
+    dept_safe = _esc(dept)
+    title = f"Attendance Report - {_esc(company)} · {dept_safe}" if company else f"Attendance Report - {dept_safe}"
     flow = _header_flow(
         title,
         f"Last {days} days · Generated {generated}",
@@ -287,9 +306,13 @@ def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], day
     doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=39 * mm, bottomMargin=18 * mm,
                              leftMargin=20 * mm, rightMargin=20 * mm)
     generated = datetime.datetime.now().strftime("%d %b %Y, %H:%M")
+    # name/dept/grade/emp_no all originate from the uploaded attendance
+    # export, not from a hardcoded string in this file -- escape before they
+    # reach Paragraph() (see module-level comment on _esc).
     flow = _header_flow(
-        f"Attendance Report - {emp['name']}",
-        f"{emp['dept']} · {emp.get('grade') or '—'} · ID {emp['emp_no']} · Last {days} days · Generated {generated}",
+        f"Attendance Report - {_esc(emp['name'])}",
+        f"{_esc(emp['dept'])} · {_esc(emp.get('grade') or '—')} · ID {_esc(str(emp['emp_no']))} · "
+        f"Last {days} days · Generated {generated}",
     )
 
     kpis = [
