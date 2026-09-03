@@ -19,6 +19,7 @@ to use the in-app "create user" panel to create one.
 
 import os
 import time
+import math
 import logging
 import datetime
 from collections import defaultdict
@@ -56,12 +57,19 @@ def _check_lockout(client_id: str):
     attempts = [t for t in _failed_attempts[client_id] if now - t < LOCKOUT_SECONDS]
     _failed_attempts[client_id] = attempts
     if len(attempts) >= MAX_FAILED_ATTEMPTS:
-        retry_after = int(LOCKOUT_SECONDS - (now - attempts[0]))
-        logger.warning("Login lockout in effect for client %s (retry in %ss)", client_id, max(retry_after, 1))
+        retry_after = max(int(LOCKOUT_SECONDS - (now - attempts[0])), 1)
+        # Retry-After stays in seconds (that's what the HTTP header is
+        # defined in), but the human-readable message is rounded up to
+        # whole minutes -- easier to read than a raw second count, and
+        # rounding up means it never reports "0 minutes" while a lockout
+        # is still active.
+        retry_after_minutes = math.ceil(retry_after / 60)
+        logger.warning("Login lockout in effect for client %s (retry in %ss)", client_id, retry_after)
         raise HTTPException(
             429,
-            f"Too many failed login attempts. Try again in {max(retry_after, 1)} seconds.",
-            headers={"Retry-After": str(max(retry_after, 1))},
+            f"Too many failed login attempts. Try again in {retry_after_minutes} "
+            f"minute{'s' if retry_after_minutes != 1 else ''}.",
+            headers={"Retry-After": str(retry_after)},
         )
 
 
