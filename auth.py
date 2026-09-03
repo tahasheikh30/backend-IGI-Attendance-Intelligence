@@ -127,6 +127,12 @@ def login(request: Request, username: str, password: str) -> str:
     if not valid:
         _record_failure(client_id)
         logger.warning("Failed login attempt for username=%r from client %s", username, client_id)
+        # Re-check right away: if this failure is the one that just used
+        # up the last allowed attempt, lock out on this same request
+        # (raises 429) instead of returning a plain 401 and only locking
+        # on a follow-up request -- the attempt that hits the limit is
+        # the one that should get the lockout response.
+        _check_lockout(client_id)
         raise HTTPException(401, "Incorrect username or password.")
 
     _record_success(client_id)
