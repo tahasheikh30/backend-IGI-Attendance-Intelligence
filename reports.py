@@ -9,8 +9,13 @@ every page's canvas (not as a flowable), so it repeats identically on
 page 2, 3, etc. of multi-page reports, not just the first page.
 
 Two entry points:
-  generate_department_report(dept, days, emps)          -> bytes
-  generate_employee_report(emp, stats, daily_rows, days) -> bytes
+  generate_department_report(dept, window, emps)          -> bytes
+  generate_employee_report(emp, stats, daily_rows, window) -> bytes
+
+`window` is the {start, end, period, days, label} dict from
+analytics_core.resolve_window -- covers both the rolling day-count window
+and the company's 19th-18th period, so a report always describes whichever
+one actually produced its numbers.
 """
 
 import datetime
@@ -247,7 +252,11 @@ def _page_decorations(canvas, doc):
     _footer(canvas, doc)
 
 
-def generate_department_report(dept: str, days: int, emps: list[dict], company: str | None = None) -> bytes:
+def generate_department_report(dept: str, window: dict, emps: list[dict], company: str | None = None) -> bytes:
+    """window: the {start, end, period, days, label} dict from
+    analytics_core.resolve_window -- `label` already reads either
+    "Last N days" or the period's own "19 Aug - 18 Sep 2026" range, so the
+    report always describes whichever window mode produced these numbers."""
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=39 * mm, bottomMargin=18 * mm,
                              leftMargin=20 * mm, rightMargin=20 * mm)
@@ -260,7 +269,7 @@ def generate_department_report(dept: str, days: int, emps: list[dict], company: 
     title = f"Attendance Report - {_esc(company)} · {dept_safe}" if company else f"Attendance Report - {dept_safe}"
     flow = _header_flow(
         title,
-        f"Last {days} days · Generated {generated}",
+        f"{_esc(window['label'])} · Generated {generated}",
     )
 
     n = len(emps) or 1
@@ -300,7 +309,7 @@ CODE_LABELS = {
 }
 
 
-def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], days: int,
+def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], window: dict,
                               weekly_hours: list[dict] | None = None) -> bytes:
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=39 * mm, bottomMargin=18 * mm,
@@ -312,7 +321,7 @@ def generate_employee_report(emp: dict, stats: dict, daily_rows: list[dict], day
     flow = _header_flow(
         f"Attendance Report - {_esc(emp['name'])}",
         f"{_esc(emp['dept'])} · {_esc(emp.get('grade') or '—')} · ID {_esc(str(emp['emp_no']))} · "
-        f"Last {days} days · Generated {generated}",
+        f"{_esc(window['label'])} · Generated {generated}",
     )
 
     kpis = [
