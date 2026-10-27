@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 attendance.db
 .env
+
+.coverage
+.pytest_cache/

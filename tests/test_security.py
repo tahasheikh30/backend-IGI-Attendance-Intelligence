@@ -1,0 +1,202 @@
+"""Response security headers and the per IP rate limit that wraps every route."""
+import types
+
+import pytest
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+
+import security
+from security import RateLimitMiddleware, SecurityHeadersMiddleware
+
+
+def mini_app(*middleware):
+    app = FastAPI()
+
+    @app.get("/ok")
+    def ok():
+        return {"ok": True}
+
+    @app.post("/post")
+    def post():
+        return {"ok": True}
+
+    @app.get("/api/health")
+    def health():
+        return {"status": "ok"}
+
+    @app.get("/denied")
+    def denied():
+        raise HTTPException(403, "no")
+
+    for m in middleware:
+        app.add_middleware(m)
+    return TestClient(app, raise_server_exceptions=False)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    now = [1_800_000_000.0]
+    monkeypatch.setattr(security, "time", types.SimpleNamespace(time=lambda: now[0]))
+    return now
+
+
+EXPECTED_HEADERS = {
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+    "referrer-policy": "strict-origin-when-cross-origin",
+    "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
+    "strict-transport-security": "max-age=63072000; includeSubDomains",
+}
+
+
+class TestSecurityHeaders:
+    def test_every_header_is_set_on_a_normal_response(self):
+        r = mini_app(SecurityHeadersMiddleware).get("/ok")
+        for name, value in EXPECTED_HEADERS.items():
+            assert r.headers[name] == value
+
+    def test_they_are_set_on_errors_and_on_other_methods_too(self):
+        c = mini_app(SecurityHeadersMiddleware)
+        for r in (c.get("/denied"), c.get("/missing"), c.post("/post"), c.delete("/ok")):
+            for name, value in EXPECTED_HEADERS.items():
+                assert r.headers[name] == value, (r.status_code, name)
+
+    def test_the_body_is_not_changed(self):
+        assert mini_app(SecurityHeadersMiddleware).get("/ok").json() == {"ok": True}
+
+    def test_the_policy_forbids_framing_and_loading_anything(self):
+        csp = mini_app(SecurityHeadersMiddleware).get("/ok").headers["content-security-policy"]
+        assert "default-src 'none'" in csp and "frame-ancestors 'none'" in csp
+
+    def test_hsts_lasts_two_years_and_covers_subdomains(self):
+        hsts = mini_app(SecurityHeadersMiddleware).get("/ok").headers["strict-transport-security"]
+        assert "max-age=63072000" in hsts and "includeSubDomains" in hsts
+
+    def test_the_real_app_sends_them_on_its_own_routes(self, client, people):
+        for r in (client.get("/api/health"), client.get("/api/me"), client.get("/api/me", headers=people["admin"]["headers"])):
+            for name, value in EXPECTED_HEADERS.items():
+                assert r.headers[name] == value
+
+
+class TestRateLimit:
+    def test_the_limits_are_120_requests_per_minute(self):
+        assert security.RATE_LIMIT_REQUESTS == 120 and security.RATE_LIMIT_WINDOW_SECONDS == 60
+
+    def test_the_first_120_requests_pass_and_the_121st_is_refused(self, clock):
+        c = mini_app(RateLimitMiddleware)
+        assert all(c.get("/ok").status_code == 200 for _ in range(120))
+        r = c.get("/ok")
+        assert r.status_code == 429
+        assert r.json() == {"detail": "Too many requests. Please slow down and try again shortly."}
+        assert r.headers["retry-after"] == "60"
+
+    def test_every_route_and_method_counts_toward_the_same_limit(self, clock):
+        c = mini_app(RateLimitMiddleware)
+        for i in range(120):
+            c.get("/ok") if i % 2 else c.post("/post")
+        assert c.get("/denied").status_code == 429
+
+    def test_the_health_check_is_never_limited_and_never_counted(self, clock):
+        c = mini_app(RateLimitMiddleware)
+        assert all(c.get("/api/health").status_code == 200 for _ in range(500))
+        assert all(c.get("/ok").status_code == 200 for _ in range(120))
+        assert c.get("/ok").status_code == 429
+        assert c.get("/api/health").status_code == 200      # still answers while everything else is limited
+
+    def test_a_minute_of_quiet_lets_the_client_back_in(self, clock):
+        c = mini_app(RateLimitMiddleware)
+        for _ in range(121):
+            c.get("/ok")
+        clock[0] += 61
+        assert c.get("/ok").status_code == 200
+
+    def test_the_window_slides_rather_than_resetting_on_the_minute(self, clock):
+        c = mini_app(RateLimitMiddleware)
+        for _ in range(60):
+            c.get("/ok")
+        clock[0] += 30
+        for _ in range(60):
+            c.get("/ok")
+        assert c.get("/ok").status_code == 429       # 121 within the last 60 seconds
+        clock[0] += 31                               # the first 60 are now older than a minute
+        assert c.get("/ok").status_code == 200
+
+    def test_a_request_exactly_a_minute_old_no_longer_counts(self, clock):
+        c = mini_app(RateLimitMiddleware)
+        for _ in range(120):
+            c.get("/ok")
+        clock[0] += 60
+        assert c.get("/ok").status_code == 200
+
+    def test_refused_requests_are_counted_in_the_log_but_expire_like_any_other(self, clock):
+        c = mini_app(RateLimitMiddleware)
+        for _ in range(121):
+            c.get("/ok")
+        clock[0] += 30
+        assert c.get("/ok").status_code == 429
+        assert len(security._request_log["testclient"]) == 122      # the refused request was recorded
+        clock[0] += 31                                              # the first 121 are now a minute old
+        assert c.get("/ok").status_code == 200
+        assert len(security._request_log["testclient"]) == 2
+
+    def test_continuous_hammering_keeps_the_block_in_place(self, clock):
+        c = mini_app(RateLimitMiddleware)
+        for _ in range(121):
+            c.get("/ok")
+        for _ in range(5):
+            clock[0] += 30
+            for _ in range(121):
+                assert c.get("/ok").status_code == 429
+
+    def test_each_client_address_has_its_own_budget(self, clock):
+        c = mini_app(RateLimitMiddleware)
+        for _ in range(121):
+            c.get("/ok", headers={"x-forwarded-for": "203.0.113.1"})
+        assert c.get("/ok", headers={"x-forwarded-for": "203.0.113.1"}).status_code == 429
+        assert c.get("/ok", headers={"x-forwarded-for": "203.0.113.2"}).status_code == 200
+
+    def test_the_first_forwarded_address_is_the_client_and_it_is_trimmed(self, clock):
+        c = mini_app(RateLimitMiddleware)
+        for i in range(121):
+            c.get("/ok", headers={"x-forwarded-for": f"  203.0.113.1 , 10.0.0.{i}"})
+        assert c.get("/ok", headers={"x-forwarded-for": "203.0.113.1"}).status_code == 429
+
+    def test_without_a_forwarded_header_the_connection_address_is_used(self, clock):
+        c = mini_app(RateLimitMiddleware)
+        for _ in range(121):
+            c.get("/ok")
+        assert c.get("/ok").status_code == 429
+        assert set(security._request_log) == {"testclient"}
+
+    def test_old_entries_are_dropped_from_the_log_as_the_client_comes_back(self, clock):
+        c = mini_app(RateLimitMiddleware)
+        for _ in range(50):
+            c.get("/ok")
+        clock[0] += 120
+        c.get("/ok")
+        assert len(security._request_log["testclient"]) == 1
+
+    def test_a_refusal_is_logged(self, clock, caplog):
+        import logging
+        c = mini_app(RateLimitMiddleware)
+        with caplog.at_level(logging.WARNING, logger="security"):
+            for _ in range(121):
+                c.get("/ok")
+        assert "Rate limit exceeded for testclient on /ok" in caplog.text
+
+    def test_the_real_app_is_limited_too_but_still_answers_its_health_check(self, client):
+        for _ in range(120):
+            client.get("/api/me")
+        assert client.get("/api/me").status_code == 429
+        assert client.get("/api/health").status_code == 200
+
+    def test_a_refusal_from_the_real_app_can_still_be_read_by_the_browser(self, client):
+        for _ in range(121):
+            client.get("/api/me", headers={"Origin": "http://localhost:5173"})
+        r = client.get("/api/me", headers={"Origin": "http://localhost:5173"})
+        assert r.status_code == 429 and "access-control-allow-origin" in r.headers
+
+    def test_the_login_lockout_and_the_rate_limit_are_separate(self, client, people):
+        for _ in range(4):
+            assert client.post("/api/auth/login", json={"username": "hr-admin", "password": "bad"}).status_code == 401
+        assert client.get("/api/health").status_code == 200
