@@ -91,8 +91,8 @@ class TestWhichRoutesArePublic:
             ("GET", "/api/health"), ("POST", "/api/auth/login"), ("GET", "/api/me"), ("POST", "/api/upload"),
             ("GET", "/api/uploads"), ("DELETE", "/api/uploads/{batch_id}"), ("GET", "/api/periods"),
             ("GET", "/api/overview"), ("GET", "/api/companies"), ("GET", "/api/departments"),
-            ("GET", "/api/departments/all"), ("GET", "/api/departments/{dept}"),
-            ("GET", "/api/departments/{dept}/report"), ("GET", "/api/employees/search"),
+            ("GET", "/api/departments/all"), ("GET", "/api/departments/{dept:path}"),
+            ("GET", "/api/departments/{dept:path}/report"), ("GET", "/api/employees/search"),
             ("GET", "/api/employees/{emp_no}"), ("GET", "/api/employees/{emp_no}/report"), ("GET", "/api/analytics"),
             ("GET", "/api/users"), ("POST", "/api/users"), ("PATCH", "/api/users/{user_id}"),
             ("POST", "/api/users/{user_id}/reset-password"), ("DELETE", "/api/users/{user_id}"),
@@ -100,7 +100,7 @@ class TestWhichRoutesArePublic:
 
     def test_literal_paths_are_registered_before_the_path_parameter_that_would_shadow_them(self):
         paths = [r.path for r in routes()]
-        assert paths.index("/api/departments/all") < paths.index("/api/departments/{dept}")
+        assert paths.index("/api/departments/all") < paths.index("/api/departments/{dept:path}")
         assert paths.index("/api/employees/search") < paths.index("/api/employees/{emp_no}")
 
     def test_the_literal_paths_really_are_reachable(self, client, people):

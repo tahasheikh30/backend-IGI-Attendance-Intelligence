@@ -521,7 +521,17 @@ class TestDepartmentAccess:
 
     def test_an_hod_with_one_company_may_leave_the_company_out(self):
         assert self.check(self.hod("IGI Life"), "Finance", None) is None
-        assert self.check(self.hod("IGI Life"), "Finance", "") is None
+
+    def test_an_hod_is_not_let_in_to_a_record_that_has_a_blank_company(self):
+        """"" means a real record with no company (not "unspecified"), which no company grant covers."""
+        assert self.check(self.hod("IGI Life"), "Finance", "").status_code == 403
+
+    def test_effective_company_fills_in_the_single_company_only_when_none_was_given(self):
+        assert auth.effective_company(self.hod("IGI Life"), None) == "IGI Life"
+        assert auth.effective_company(self.hod("IGI Life"), "X") == "X"
+        assert auth.effective_company(self.hod("A", "B"), None) is None
+        assert auth.effective_company(self.hod(), None) is None
+        assert auth.effective_company(self.mgr(("A", "x")), None) is None
 
     def test_an_hod_with_two_companies_must_say_which(self):
         e = self.check(self.hod("A", "B"), "Finance", None)

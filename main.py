@@ -1,4 +1,5 @@
 import os
+import re
 import logging
 import tempfile
 import datetime
@@ -6,6 +7,7 @@ import datetime
 from fastapi import FastAPI, UploadFile, File, HTTPException, Response, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.middleware.base import BaseHTTPMiddleware
 from pydantic import BaseModel
 
 from db import init_db, get_conn
@@ -47,11 +49,24 @@ if _origins == ["*"]:
         "handles production traffic."
     )
 
+class CatchAllErrorMiddleware(BaseHTTPMiddleware):
+    """Turns an unexpected exception into the generic 500 INSIDE the other middleware, so that response still gets
+    the security headers and the CORS headers (Starlette's own handler for Exception runs outside all of them,
+    which makes a browser report a network error instead of showing the message)."""
+    async def dispatch(self, request, call_next):
+        try:
+            return await call_next(request)
+        except Exception:
+            logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+            return JSONResponse(status_code=500, content={"detail": "Something went wrong. Please try again."})
+
+
 # Middleware order: add_middleware() stacks outward-in, so the LAST one
 # added is the OUTERMOST -- the first to see a request, the last to touch
 # a response. CORS is added last so it wraps everything (including error
 # responses from the handlers above), and always gets to answer preflight
 # OPTIONS requests and attach Access-Control-* headers.
+app.add_middleware(CatchAllErrorMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(RateLimitMiddleware)
 app.add_middleware(
@@ -87,6 +102,23 @@ def me(user: dict = Depends(auth.get_current_user)):
     called once after login/refresh so the UI can hide admin-only nav
     (upload, user management) and the company switcher for managers."""
     return user
+
+
+def _window(days, period):
+    try:
+        return ac.resolve_window(days, period)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+def _peer_stats(emp, window):
+    """Scores for the employee's own department IN THEIR OWN COMPANY, the same population the department page
+    ranks them against (department names repeat across companies)."""
+    if emp["company"]:
+        rows = ac.employee_rows(window["start"], window["end"], emp["dept"], emp["company"])
+    else:
+        rows = ac.employee_rows(window["start"], window["end"], dept_scope=[("", emp["dept"])])
+    return ac.score_anomalies(rows)
 
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25MB -- generous for an attendance export, guards against abuse
@@ -168,7 +200,7 @@ def overview(days: int = 30, period: str | None = None, company: str | None = No
     # `period` (a 'YYYY-MM' 19th-18th company period) is an alternative to
     # `days` -- resolve_window() turns whichever was given into the same
     # {start, end} shape every query downstream filters on.
-    window = ac.resolve_window(days, period)
+    window = _window(days, period)
     scope = auth.dept_scope_for(user)
     cscope = auth.company_scope_for(user)
     if cscope is not None and company:
@@ -327,7 +359,26 @@ def list_all_departments(admin: dict = Depends(auth.require_admin)):
     return [{"company": r["company"] or "", "dept": r["dept"], "employees": r["employees"]} for r in rows]
 
 
-@app.get("/api/departments/{dept}")
+# The department is a {dept:path} so a name containing a slash (R&D/QA) can be opened. The /report route must be
+# registered first: otherwise "Finance/report" would be read as a department called "Finance/report".
+@app.get("/api/departments/{dept:path}/report")
+def department_report(dept: str, days: int = 30, period: str | None = None, company: str | None = None,
+                       user: dict = Depends(auth.get_current_user)):
+    company = auth.effective_company(user, company)
+    auth.assert_department_access(user, dept, company)
+    window = _window(days, period)
+    emps = ac.score_anomalies(ac.employee_rows(window["start"], window["end"], dept, company))
+    if not emps:
+        raise HTTPException(404, f"No data for department '{dept}' in this window")
+    pdf_bytes = reports.generate_department_report(dept, window, emps, company=company)
+    safe_name = re.sub(r"[^A-Za-z0-9]", "_", f"{company}_{dept}" if company else dept)
+    return Response(
+        content=pdf_bytes, media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}_attendance_report.pdf"'},
+    )
+
+
+@app.get("/api/departments/{dept:path}")
 def department_detail(dept: str, days: int = 30, period: str | None = None, company: str | None = None,
                        user: dict = Depends(auth.get_current_user)):
     # company is optional so old links without it still work for admins,
@@ -335,8 +386,9 @@ def department_detail(dept: str, days: int = 30, period: str | None = None, comp
     # across companies) this keeps the drill-down scoped to that company
     # instead of silently pooling in a same-named department from another
     # company. Managers must always match one of their explicit grants.
+    company = auth.effective_company(user, company)
     auth.assert_department_access(user, dept, company)
-    window = ac.resolve_window(days, period)
+    window = _window(days, period)
     emps = ac.score_anomalies(ac.employee_rows(window["start"], window["end"], dept, company))
     if not emps:
         raise HTTPException(404, f"No data for department '{dept}' in this window")
@@ -354,22 +406,6 @@ def department_detail(dept: str, days: int = 30, period: str | None = None, comp
     }
     return {"dept": dept, "company": company, "kpis": kpis, "employees": emps,
             "windowDays": window["days"], "period": window["period"], "windowLabel": window["label"]}
-
-
-@app.get("/api/departments/{dept}/report")
-def department_report(dept: str, days: int = 30, period: str | None = None, company: str | None = None,
-                       user: dict = Depends(auth.get_current_user)):
-    auth.assert_department_access(user, dept, company)
-    window = ac.resolve_window(days, period)
-    emps = ac.score_anomalies(ac.employee_rows(window["start"], window["end"], dept, company))
-    if not emps:
-        raise HTTPException(404, f"No data for department '{dept}' in this window")
-    pdf_bytes = reports.generate_department_report(dept, window, emps, company=company)
-    safe_name = "".join(c if c.isalnum() else "_" for c in (f"{company}_{dept}" if company else dept))
-    return Response(
-        content=pdf_bytes, media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{safe_name}_attendance_report.pdf"'},
-    )
 
 
 @app.get("/api/employees/search")
@@ -400,7 +436,7 @@ def search_employees(q: str = "", user: dict = Depends(auth.get_current_user)):
     if scope is not None:
         if not scope:
             return []
-        clause = " OR ".join(["(company = %s AND dept = %s)"] * len(scope))
+        clause = " OR ".join(["(COALESCE(company, '') = %s AND dept = %s)"] * len(scope))
         where += f" AND ({clause})"
         for c, d in scope:
             params.extend([c or "", d])
@@ -423,7 +459,7 @@ def search_employees(q: str = "", user: dict = Depends(auth.get_current_user)):
 @app.get("/api/employees/{emp_no}")
 def employee_detail(emp_no: str, days: int = 365, period: str | None = None,
                      user: dict = Depends(auth.get_current_user)):
-    window = ac.resolve_window(days, period)
+    window = _window(days, period)
     with get_conn() as conn:
         emp = conn.execute("SELECT * FROM employees WHERE emp_no = %s", (emp_no,)).fetchone()
         if not emp:
@@ -431,14 +467,14 @@ def employee_detail(emp_no: str, days: int = 365, period: str | None = None,
         # Access is checked against the employee's OWN dept/company, not
         # anything the caller passed in -- a manager can't view someone
         # outside their granted departments no matter what URL they hit.
-        auth.assert_department_access(user, emp["dept"], emp["company"])
+        auth.assert_department_access(user, emp["dept"], emp["company"] or "")
         daily = conn.execute(
             "SELECT date, day_name, shift, time_in, time_out, late_min, early_min, ot_min, code, remarks "
             "FROM attendance WHERE emp_no = %s AND date >= %s AND date <= %s ORDER BY date",
             (emp_no, window["start"], window["end"]),
         ).fetchall()
 
-    stats_row = ac.score_anomalies(ac.employee_rows(window["start"], window["end"], emp["dept"]))
+    stats_row = _peer_stats(emp, window)
     my_stats = next((e for e in stats_row if e["empNo"] == emp_no), None)
     # Fixed 19th-anchored weekly chunks when the window came from a company
     # period, real ISO weeks otherwise -- see employee_weekly_hours.
@@ -460,19 +496,19 @@ def employee_detail(emp_no: str, days: int = 365, period: str | None = None,
 @app.get("/api/employees/{emp_no}/report")
 def employee_report(emp_no: str, days: int = 365, period: str | None = None,
                      user: dict = Depends(auth.get_current_user)):
-    window = ac.resolve_window(days, period)
+    window = _window(days, period)
     with get_conn() as conn:
         emp = conn.execute("SELECT * FROM employees WHERE emp_no = %s", (emp_no,)).fetchone()
         if not emp:
             raise HTTPException(404, "Employee not found")
-        auth.assert_department_access(user, emp["dept"], emp["company"])
+        auth.assert_department_access(user, emp["dept"], emp["company"] or "")
         daily = conn.execute(
             "SELECT date, day_name, shift, time_in, time_out, late_min, early_min, ot_min, code, remarks "
             "FROM attendance WHERE emp_no = %s AND date >= %s AND date <= %s ORDER BY date",
             (emp_no, window["start"], window["end"]),
         ).fetchall()
 
-    stats_row = ac.score_anomalies(ac.employee_rows(window["start"], window["end"], emp["dept"]))
+    stats_row = _peer_stats(emp, window)
     my_stats = next((e for e in stats_row if e["empNo"] == emp_no), None)
     if not my_stats:
         raise HTTPException(404, "No attendance data for this employee in this window")
@@ -482,7 +518,7 @@ def employee_report(emp_no: str, days: int = 365, period: str | None = None,
     )
 
     pdf_bytes = reports.generate_employee_report(dict(emp), my_stats, [dict(d) for d in daily], window, weekly_hours)
-    safe_name = "".join(c if c.isalnum() else "_" for c in emp["name"])
+    safe_name = re.sub(r"[^A-Za-z0-9]", "_", emp["name"])
     return Response(
         content=pdf_bytes, media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{safe_name}_attendance_report.pdf"'},
@@ -492,7 +528,7 @@ def employee_report(emp_no: str, days: int = 365, period: str | None = None,
 @app.get("/api/analytics")
 def analytics(days: int = 90, period: str | None = None, dept: str | None = None,
               company: str | None = None, user: dict = Depends(auth.get_current_user)):
-    window = ac.resolve_window(days, period)
+    window = _window(days, period)
 
     # Managers are always scoped to their granted departments (dept_scope).
     # If they pass a specific dept (drilling into one from their own
@@ -524,7 +560,7 @@ def analytics(days: int = 90, period: str | None = None, dept: str | None = None
         if not scope:
             filter_clause = "AND 1=0"
         else:
-            clause = " OR ".join(["(e.company = %s AND e.dept = %s)"] * len(scope))
+            clause = " OR ".join(["(COALESCE(e.company, '') = %s AND e.dept = %s)"] * len(scope))
             filter_clause = f"AND ({clause})"
             for c, d in scope:
                 scope_params.extend([c or "", d])
@@ -731,6 +767,13 @@ class ResetPasswordRequest(BaseModel):
     password: str
 
 
+def _check_password(password: str):
+    if len(password) < 8:
+        raise HTTPException(400, "Password must be at least 8 characters")
+    if len(password.encode()) > auth.MAX_PASSWORD_BYTES:
+        raise HTTPException(400, f"Password must be at most {auth.MAX_PASSWORD_BYTES} bytes")
+
+
 def _set_user_departments(conn, user_id: int, departments: list[DepartmentGrant]):
     conn.execute("DELETE FROM user_department_access WHERE user_id = %s", (user_id,))
     if departments:
@@ -777,8 +820,11 @@ def list_users(admin: dict = Depends(auth.require_admin)):
 def create_user(body: CreateUserRequest, admin: dict = Depends(auth.require_admin)):
     if body.role not in ("admin", "hod", "manager"):
         raise HTTPException(400, "role must be 'admin', 'hod', or 'manager'")
-    if len(body.password) < 8:
-        raise HTTPException(400, "Password must be at least 8 characters")
+    _check_password(body.password)
+    body.username = body.username.strip()
+    body.name = body.name.strip()
+    if not body.username or not body.name:
+        raise HTTPException(400, "Username and display name can't be blank")
     with get_conn() as conn:
         existing = conn.execute("SELECT id FROM users WHERE username = %s", (body.username,)).fetchone()
         if existing:
@@ -817,8 +863,10 @@ def update_user(user_id: int, body: UpdateUserRequest, admin: dict = Depends(aut
 
         updates, params = [], []
         if body.name is not None:
+            if not body.name.strip():
+                raise HTTPException(400, "Display name can't be blank")
             updates.append("name = %s")
-            params.append(body.name)
+            params.append(body.name.strip())
         if body.role is not None:
             updates.append("role = %s")
             params.append(body.role)
@@ -852,8 +900,7 @@ def update_user(user_id: int, body: UpdateUserRequest, admin: dict = Depends(aut
 
 @app.post("/api/users/{user_id}/reset-password")
 def reset_password(user_id: int, body: ResetPasswordRequest, admin: dict = Depends(auth.require_admin)):
-    if len(body.password) < 8:
-        raise HTTPException(400, "Password must be at least 8 characters")
+    _check_password(body.password)
     with get_conn() as conn:
         cur = conn.execute(
             "UPDATE users SET password_hash = %s WHERE id = %s", (auth.hash_password(body.password), user_id)

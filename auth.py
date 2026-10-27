@@ -93,6 +93,9 @@ def _jwt_secret() -> str:
     return secret
 
 
+MAX_PASSWORD_BYTES = 72  # bcrypt's hard limit
+
+
 def hash_password(password: str) -> str:
     """Used by the user-management endpoints when creating a user or
     resetting a password -- never call bcrypt directly outside this file."""
@@ -122,7 +125,9 @@ def login(request: Request, username: str, password: str) -> str:
     with get_conn() as conn:
         user = conn.execute("SELECT * FROM users WHERE username = %s", (username,)).fetchone()
 
-    valid = bool(user) and user["active"] and bcrypt.checkpw(password.encode(), user["password_hash"].encode())
+    # bcrypt only looks at the first 72 bytes and (v5) refuses longer input: such a password can never be right.
+    valid = (bool(user) and user["active"] and len(password.encode()) <= MAX_PASSWORD_BYTES
+             and bcrypt.checkpw(password.encode(), user["password_hash"].encode()))
 
     if not valid:
         _record_failure(client_id)
@@ -231,6 +236,14 @@ def company_scope_for(user: dict) -> list[str] | None:
     return list(user["companies"])
 
 
+def effective_company(user: dict, company: str | None) -> str | None:
+    """The company a department drill-down should really be narrowed to. An HOD who holds exactly one company
+    and did not name one means that company; everyone else keeps what they asked for."""
+    if company is None and user["role"] == "hod" and len(user["companies"]) == 1:
+        return user["companies"][0]
+    return company
+
+
 def assert_department_access(user: dict, dept: str, company: str | None):
     """Raises 403 if `user` isn't authorized to view this (company, dept).
     Admins always pass. HODs pass if the company matches one of their
@@ -238,19 +251,20 @@ def assert_department_access(user: dict, dept: str, company: str | None):
     (company, dept) grant. Call this on every single-department drill-down
     route (department detail/report, employee detail/report) before doing
     any work, since those aren't naturally scoped by dept_scope_for /
-    company_scope_for."""
+    company_scope_for.
+
+    company=None means "the caller did not say" (an HOD with a single company then gets that one);
+    company="" means "a real employee with no company", which no HOD grant covers."""
     if user["role"] == "admin":
         return
 
     if user["role"] == "hod":
-        if company and company in user["companies"]:
-            return
-        if not company and len(user["companies"]) == 1:
-            # Unambiguous -- they only have one company, so an omitted
-            # company param can only mean that one.
-            return
-        if not company:
+        if company is None:
+            if len(user["companies"]) == 1:
+                return
             raise HTTPException(400, "Please specify a company - you have access to more than one.")
+        if company in user["companies"]:
+            return
         raise HTTPException(403, "You don't have access to that company.")
 
     # manager
