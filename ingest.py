@@ -51,7 +51,9 @@ what they were scheduled for.
 """
 
 import datetime
+import zipfile
 from openpyxl import load_workbook
+from openpyxl.utils.exceptions import InvalidFileException
 from psycopg2.extras import execute_values
 from db import get_conn
 
@@ -84,13 +86,16 @@ def _late_cutoff(shift_start):
 def _early_cutoff(shift_end, arrived_early):
     # An early-bird arrival earns a looser (earlier) leave threshold,
     # taking priority over the normal shift_end-based cutoff.
-    if arrived_early:
-        return EARLY_BIRD_FLEX_LEAVE_TIME
     if shift_end is None:
-        return OFFICIAL_END_TIME
-    if _STANDARD_END_RANGE[0] <= shift_end <= _STANDARD_END_RANGE[1]:
-        return min(shift_end, OFFICIAL_END_TIME)
-    return shift_end
+        normal = OFFICIAL_END_TIME
+    elif _STANDARD_END_RANGE[0] <= shift_end <= _STANDARD_END_RANGE[1]:
+        normal = min(shift_end, OFFICIAL_END_TIME)
+    else:
+        normal = shift_end
+    # Never stricter than the normal rule: a shift that already ends before the flex time keeps its own end.
+    if arrived_early:
+        return min(EARLY_BIRD_FLEX_LEAVE_TIME, normal)
+    return normal
 
 
 def _is_standard_shift(shift_start):
@@ -234,20 +239,25 @@ def _classify(shift, shift_start, shift_end, time_in, time_out, remarks):
 
 
 def ingest_file(path: str, filename: str) -> dict:
-    wb = load_workbook(path, data_only=True)
+    try:
+        wb = load_workbook(path, data_only=True)
+    except (zipfile.BadZipFile, InvalidFileException, OSError, KeyError):
+        raise ValueError("That file isn't a valid .xlsx spreadsheet.")
     ws = wb.active
 
     col_map = _build_column_map(ws)
     rows = list(ws.iter_rows(min_row=2, values_only=True))
 
     employees = {}
-    records = []
+    records = {}          # keyed by (employee, date): a day repeated in one file keeps its LAST row
     dates = []
 
-    for r in rows:
+    for line_no, r in enumerate(rows, start=2):
         emp_no = _cell(r, col_map, "emp_no")
         if emp_no is None:
             continue
+        if _cell(r, col_map, "date") is None:
+            continue      # no date, nothing to record
 
         name = _clean_text(_cell(r, col_map, "name"))
         company = _clean_text(_cell(r, col_map, "company"))
@@ -268,21 +278,25 @@ def ingest_file(path: str, filename: str) -> dict:
         # company's own grace-period policy above.
 
         emp_no = _clean_text(str(emp_no))
+        if not name:
+            raise ValueError(f"Row {line_no} (employee {emp_no}) has no employee name; nothing was imported.")
         employees[emp_no] = (emp_no, name, dept or "Unassigned", grade, status, company)
 
         d = date.date().isoformat() if isinstance(date, datetime.datetime) else str(date)
-        dates.append(d)
 
         code, late_min, early_min, ot_min = _classify(shift, shift_start, shift_end, time_in, time_out, remarks)
 
-        records.append((
+        records[(emp_no, d)] = (
             emp_no, d, day, shift,
             shift_start.strftime("%H:%M") if isinstance(shift_start, datetime.time) else None,
             shift_end.strftime("%H:%M") if isinstance(shift_end, datetime.time) else None,
             time_in.strftime("%H:%M:%S") if isinstance(time_in, datetime.time) else None,
             time_out.strftime("%H:%M:%S") if isinstance(time_out, datetime.time) else None,
             late_min, early_min, ot_min, code, (remarks or "").strip(),
-        ))
+        )
+
+    records = list(records.values())
+    dates = [rec[1] for rec in records]
 
     with get_conn() as conn:
         cur = conn.execute(

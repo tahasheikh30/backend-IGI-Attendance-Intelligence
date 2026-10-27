@@ -108,7 +108,7 @@ def employee_rows(start: str, end: str, dept: str | None = None, company: str | 
     if dept_scope is not None:
         if not dept_scope:
             return []
-        clause = " OR ".join(["(e.company = %s AND e.dept = %s)"] * len(dept_scope))
+        clause = " OR ".join(["(COALESCE(e.company, '') = %s AND e.dept = %s)"] * len(dept_scope))
         extra_filter = f"AND ({clause})"
         for c, d in dept_scope:
             params.extend([c or "", d])
@@ -177,12 +177,10 @@ def employee_rows(start: str, end: str, dept: str | None = None, company: str | 
 #     not whatever the ISO calendar happens to call that week.
 _TOTAL_HOURS_EXPR = """
         SUM(
-            EXTRACT(EPOCH FROM (
-                CASE WHEN a.time_out::time < a.time_in::time
-                     THEN a.time_out::time + INTERVAL '24 hours'
-                     ELSE a.time_out::time END
-                - a.time_in::time
-            )) / 3600.0
+            (
+                EXTRACT(EPOCH FROM a.time_out::time) - EXTRACT(EPOCH FROM a.time_in::time)
+                + CASE WHEN a.time_out::time < a.time_in::time THEN 86400 ELSE 0 END
+            ) / 3600.0
         ) AS total_hours
 """
 
