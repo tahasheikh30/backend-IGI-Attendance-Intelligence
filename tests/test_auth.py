@@ -88,8 +88,23 @@ class TestClientIdentity:
     def test_the_connection_address_is_used_by_default(self):
         assert client_ip(Req("1.2.3.4")) == "1.2.3.4"
 
-    def test_the_first_forwarded_address_wins_and_is_trimmed(self):
-        assert client_ip(Req("10.0.0.1", " 203.0.113.9 , 70.1.1.1, 10.0.0.1")) == "203.0.113.9"
+    def test_the_address_the_trusted_proxy_appended_is_the_client_and_is_trimmed(self):
+        assert client_ip(Req("10.0.0.1", " 6.6.6.6 , 203.0.113.9 ")) == "203.0.113.9"
+
+    def test_an_address_the_client_put_at_the_front_is_not_believed(self):
+        assert client_ip(Req("10.0.0.1", "1.1.1.1, 203.0.113.9")) == "203.0.113.9"
+
+    def test_two_trusted_proxies_means_the_second_from_the_right(self):
+        assert client_ip(Req("10.0.0.1", "9.9.9.9, 203.0.113.9, 172.16.0.5"), trusted_proxies=2) == "203.0.113.9"
+
+    def test_a_header_shorter_than_the_proxy_chain_falls_back_to_the_peer(self):
+        assert client_ip(Req("10.0.0.1", "203.0.113.9"), trusted_proxies=2) == "10.0.0.1"
+
+    def test_with_no_trusted_proxy_the_header_is_ignored(self):
+        assert client_ip(Req("10.0.0.1", "203.0.113.9"), trusted_proxies=0) == "10.0.0.1"
+
+    def test_an_empty_header_falls_back_to_the_peer(self):
+        assert client_ip(Req("10.0.0.1", " , ")) == "10.0.0.1"
 
     def test_a_single_forwarded_address(self):
         assert client_ip(Req("10.0.0.1", "203.0.113.9")) == "203.0.113.9"

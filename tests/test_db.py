@@ -437,13 +437,23 @@ class TestSettings:
     def test_nothing_set_gives_the_defaults(self):
         s = Settings.from_env({})
         assert (s.database_url, s.jwt_secret, s.token_expire_hours) == (None, None, 12.0)
-        assert s.cors_allows_any_origin and s.max_upload_bytes == 25 * 1024 * 1024
+        assert s.cors_origins == () and not s.cors_allows_any_origin and s.trusted_proxies == 1
+        assert s.max_upload_bytes == 25 * 1024 * 1024
         assert (s.db_pool_min, s.db_pool_max) == (1, 10)
 
-    @pytest.mark.parametrize("raw", ["*", "  *  ", ""])
-    def test_a_star_or_nothing_allows_every_origin(self, raw):
-        assert Settings.from_env({"CORS_ORIGINS": raw}).cors_origins in (("*",), ())
-        assert Settings.from_env({"CORS_ORIGINS": "*"}).cors_allows_any_origin
+    @pytest.mark.parametrize("raw", ["*", "  *  "])
+    def test_a_star_allows_every_origin(self, raw):
+        s = Settings.from_env({"CORS_ORIGINS": raw})
+        assert s.cors_origins == ("*",) and s.cors_allows_any_origin
+
+    @pytest.mark.parametrize("env", [{}, {"CORS_ORIGINS": ""}, {"CORS_ORIGINS": " , "}])
+    def test_nothing_allows_no_origin_at_all(self, env):
+        s = Settings.from_env(env)
+        assert s.cors_origins == () and not s.cors_allows_any_origin
+
+    def test_the_trusted_proxy_count_is_read_from_the_environment(self):
+        assert Settings.from_env({"TRUSTED_PROXIES": "2"}).trusted_proxies == 2
+        assert Settings.from_env({"TRUSTED_PROXIES": "0"}).trusted_proxies == 0
 
     def test_a_listed_origin_is_not_a_wildcard(self):
         assert not Settings.from_env({"CORS_ORIGINS": "https://a.app"}).cors_allows_any_origin

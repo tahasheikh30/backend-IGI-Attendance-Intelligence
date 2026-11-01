@@ -173,16 +173,19 @@ class TestCors:
         return c.options("/api/overview", headers={"Origin": origin, "Access-Control-Request-Method": "GET",
                                                    "Access-Control-Request-Headers": headers})
 
-    def test_with_nothing_configured_any_origin_is_allowed_and_a_warning_is_logged(self, storage, monkeypatch, caplog):
+    def test_with_nothing_configured_no_other_origin_is_allowed_and_a_warning_is_logged(self, storage, monkeypatch, caplog):
         with caplog.at_level(logging.WARNING, logger="attendance-api"):
             mod = load_app_copy(monkeypatch, None)
-        assert mod._origins == ["*"]
+        assert mod._origins == []
         assert "CORS_ORIGINS is not set" in caplog.text
         r = self.preflight(mod, "https://anything.example")
-        assert r.status_code == 200 and r.headers["access-control-allow-origin"] == "*"
+        assert r.status_code == 400 and "access-control-allow-origin" not in r.headers
 
-    def test_an_explicit_star_is_the_same_as_nothing(self, storage, monkeypatch):
-        assert load_app_copy(monkeypatch, "  *  ")._origins == ["*"]
+    def test_an_explicit_star_still_allows_everything_but_says_so(self, storage, monkeypatch, caplog):
+        with caplog.at_level(logging.WARNING, logger="attendance-api"):
+            mod = load_app_copy(monkeypatch, "  *  ")
+        assert mod._origins == ["*"] and "CORS_ORIGINS is '*'" in caplog.text
+        assert self.preflight(mod, "https://anything.example").headers["access-control-allow-origin"] == "*"
 
     def test_a_list_of_origins_is_split_and_trimmed(self, storage, monkeypatch):
         mod = load_app_copy(monkeypatch, " https://a.vercel.app , https://b.vercel.app ,, ")
