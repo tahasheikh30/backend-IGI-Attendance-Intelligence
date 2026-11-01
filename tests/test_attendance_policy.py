@@ -1,5 +1,5 @@
 """
-The company attendance policy, as ingest.py applies it to one row of the export: the 09:15 grace period, the
+The company attendance policy, as AttendanceClassifier applies it to one row of the export: the 09:15 grace period, the
 17:30 end of day, the early bird flexibility, overtime, and the remark words that make a day a rest day,
 holiday, leave or missing punch. Everything here is pure logic: no spreadsheet and no database.
 """
@@ -7,8 +7,17 @@ import datetime
 
 import pytest
 
-import ingest
-from ingest import _classify, _clean_text, _early_cutoff, _is_standard_shift, _late_cutoff, _t2min
+from app.domain.attendance import AttendanceClassifier, AttendanceCode, AttendancePolicy, to_minutes
+from app.services.ingest import clean_text
+
+POLICY = AttendancePolicy()
+CLASSIFIER = AttendanceClassifier(POLICY)
+_t2min = to_minutes
+_late_cutoff = POLICY.late_cutoff
+_early_cutoff = POLICY.early_cutoff
+_is_standard_shift = POLICY.is_standard_shift
+_clean_text = clean_text
+_classify = CLASSIFIER.classify
 
 
 def T(h, m=0, s=0):
@@ -21,14 +30,14 @@ def classify(tin=None, tout=None, *, start=T(9), end=T(17, 30), shift="DAY", rem
 
 class TestConstants:
     def test_the_policy_times(self):
-        assert ingest.LATE_GRACE_TIME == T(9, 15)
-        assert ingest.OFFICIAL_END_TIME == T(17, 30)
-        assert ingest.EARLY_BIRD_TIME == T(9, 10)
-        assert ingest.EARLY_BIRD_FLEX_LEAVE_TIME == T(17, 15)
+        assert POLICY.late_grace_time == T(9, 15)
+        assert POLICY.official_end_time == T(17, 30)
+        assert POLICY.early_bird_time == T(9, 10)
+        assert POLICY.early_bird_flex_leave_time == T(17, 15)
 
     def test_the_standard_shift_ranges(self):
-        assert ingest._STANDARD_START_RANGE == (T(6), T(11))
-        assert ingest._STANDARD_END_RANGE == (T(14), T(21))
+        assert POLICY.standard_start_range == (T(6), T(11))
+        assert POLICY.standard_end_range == (T(14), T(21))
 
 
 class TestMinutes:
@@ -326,3 +335,27 @@ class TestCleanText:
 
     def test_case_is_preserved(self):
         assert _clean_text("it") != _clean_text("IT")
+
+
+class TestPolicyIsData:
+    def test_the_classifier_applies_whatever_policy_it_is_given(self):
+        lenient = AttendanceClassifier(AttendancePolicy(late_grace_time=T(10, 0)))
+        args = ("DAY", T(9), T(17, 30), T(9, 45), T(17, 30), "")
+        assert CLASSIFIER.classify(*args).code == AttendanceCode.LATE
+        assert lenient.classify(*args).code == AttendanceCode.ON_TIME
+
+    def test_the_overtime_threshold_is_part_of_the_policy(self):
+        strict = AttendanceClassifier(AttendancePolicy(overtime_threshold_minutes=10))
+        args = ("DAY", T(9), T(17, 30), T(9), T(17, 45), "")
+        assert CLASSIFIER.classify(*args).ot_min == 0
+        assert strict.classify(*args).ot_min == 15
+
+    def test_a_policy_cannot_be_changed_after_it_is_built(self):
+        with pytest.raises(AttributeError):
+            POLICY.late_grace_time = T(10)
+
+    def test_the_result_unpacks_like_a_tuple_and_has_names(self):
+        result = CLASSIFIER.classify("DAY", T(9), T(17, 30), T(9, 30), T(17, 30), "")
+        code, late, early, ot = result
+        assert (code, late, early, ot) == (result.code, result.late_min, result.early_min, result.ot_min)
+        assert code is AttendanceCode.LATE

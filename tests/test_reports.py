@@ -4,7 +4,9 @@ import io
 import pytest
 from pypdf import PdfReader
 
-import reports
+from app.core.clock import FixedClock
+from app.domain.window import TimeWindow
+from app.reports.service import ReportService
 
 
 def text(response) -> str:
@@ -109,7 +111,8 @@ class TestEmployeeReport:
 
 
 class TestGenerators:
-    window = {"start": "2026-10-01", "end": "2026-10-26", "period": None, "days": 30, "label": "Last 30 days"}
+    window = TimeWindow(start="2026-10-01", end="2026-10-26", period=None, days=30, label="Last 30 days")
+    service = ReportService(FixedClock("2026-10-26"))
 
     def emp(self, **over):
         base = {"empNo": "E1", "name": "Test Person", "dept": "Ops", "grade": "G1", "company": "Co", "scheduled": 10, "late": 2,
@@ -119,17 +122,17 @@ class TestGenerators:
         return base
 
     def test_department_report_handles_a_single_employee(self):
-        pdf = reports.generate_department_report("Ops", self.window, [self.emp()], company="Co")
+        pdf = self.service.department_report("Ops", self.window, [self.emp()], company="Co").content
         assert pdf.startswith(b"%PDF") and "Test Person" in "\n".join(p.extract_text() for p in PdfReader(io.BytesIO(pdf)).pages)
 
     def test_department_report_handles_nobody_flagged_and_everybody_flagged(self):
         for flagged in (False, True):
             emps = [self.emp(empNo=str(i), name=f"P{i}", flagged=flagged) for i in range(5)]
-            assert reports.generate_department_report("Ops", self.window, emps).startswith(b"%PDF")
+            assert self.service.department_report("Ops", self.window, emps).content.startswith(b"%PDF")
 
     def test_employee_report_without_any_days(self):
-        pdf = reports.generate_employee_report({"emp_no": "E1", "name": "Test Person", "dept": "Ops", "grade": "G1",
-                                                "status": "Active", "company": "Co"}, self.emp(), [], self.window, [])
+        pdf = self.service.employee_report({"emp_no": "E1", "name": "Test Person", "dept": "Ops", "grade": "G1",
+                                            "status": "Active", "company": "Co"}, self.emp(), [], self.window, []).content
         assert pdf.startswith(b"%PDF")
 
     def test_employee_report_with_every_day_code(self):
@@ -137,10 +140,26 @@ class TestGenerators:
                  "time_out": None if c in "MRHV" else "17:30:00", "late_min": 10 if c == "L" else 0,
                  "early_min": 5 if c == "E" else 0, "ot_min": 0, "code": c, "remarks": ""} for i, c in enumerate("PLEMVRH")]
         weekly = [{"weekStart": "2026-10-01", "weekEnd": "2026-10-07", "daysPresent": 3, "totalHours": 25.5, "avgHoursPerDay": 8.5}]
-        pdf = reports.generate_employee_report({"emp_no": "E1", "name": "Test Person", "dept": "Ops", "grade": "G1",
-                                                "status": "Active", "company": "Co"}, self.emp(), days, self.window, weekly)
+        pdf = self.service.employee_report({"emp_no": "E1", "name": "Test Person", "dept": "Ops", "grade": "G1",
+                                            "status": "Active", "company": "Co"}, self.emp(), days, self.window, weekly).content
         assert pdf.startswith(b"%PDF") and len(PdfReader(io.BytesIO(pdf)).pages) >= 1
 
     def test_the_output_is_bytes_and_repeatable(self):
-        a = reports.generate_department_report("Ops", self.window, [self.emp()])
+        a = self.service.department_report("Ops", self.window, [self.emp()]).content
         assert isinstance(a, bytes) and len(a) > 1000
+
+
+class TestPdfDocument:
+    service = ReportService(FixedClock("2026-10-26"))
+    window = TestGenerators.window
+
+    def test_the_file_name_keeps_only_letters_and_digits(self):
+        doc = self.service.department_report("R&D/QA", self.window, [TestGenerators().emp()], company="IGI General")
+        assert doc.filename == "IGI_General_R_D_QA_attendance_report.pdf"
+        assert doc.content_disposition == 'attachment; filename="IGI_General_R_D_QA_attendance_report.pdf"'
+        assert doc.media_type == "application/pdf"
+
+    def test_the_generated_time_comes_from_the_injected_clock(self):
+        pdf = self.service.department_report("Ops", self.window, [TestGenerators().emp()]).content
+        text = "\n".join(p.extract_text() for p in PdfReader(io.BytesIO(pdf)).pages)
+        assert "Generated 26 Oct 2026, 12:00" in text

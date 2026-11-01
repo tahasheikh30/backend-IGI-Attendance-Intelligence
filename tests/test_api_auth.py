@@ -75,12 +75,10 @@ class TestLogin:
     def test_an_empty_password_is_just_a_wrong_password(self, client, people):
         assert login(client, password="").status_code == 401
 
-    def test_a_password_with_unicode_checks_out(self, client, storage):
-        from tests import fixtures as fx
-        import auth
-        with storage.get_conn() as conn:
+    def test_a_password_with_unicode_checks_out(self, client, storage, container):
+        with storage.connection() as conn:
             conn.execute("INSERT INTO users (username,name,password_hash,role,active,created_at) VALUES (%s,%s,%s,'admin',TRUE,'x')",
-                         ("uni", "Uni", auth.hash_password("pässwörd-ñ-日本語")))
+                         ("uni", "Uni", container.hasher.hash("pässwörd-ñ-日本語")))
         assert login(client, "uni", "pässwörd-ñ-日本語").status_code == 200
         assert login(client, "uni", "passwoerd").status_code == 401
 

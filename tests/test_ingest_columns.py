@@ -7,11 +7,19 @@ import random
 import pytest
 from openpyxl import Workbook
 
-import ingest
-from ingest import _build_column_map, _cell
+from app.services.ingest import COLUMN_ALIASES, REQUIRED_FIELDS, ColumnMap
 from tests.fixtures import HEADERS, make_workbook, row
 
 REQUIRED = ["emp_no", "name", "dept", "date", "shift", "shift_start", "shift_end", "time_in", "time_out"]
+
+
+def _build_column_map(ws):
+    """The field -> column mapping for the header row of a worksheet."""
+    return ColumnMap.from_header(next(ws.iter_rows(min_row=1, max_row=1, values_only=True), ())).positions
+
+
+def _cell(row, positions, field):
+    return ColumnMap(positions).get(row, field)
 
 
 def sheet(headers):
@@ -131,8 +139,8 @@ class TestCell:
 
 
 def test_every_required_field_has_at_least_one_alias():
-    for field in ingest._REQUIRED_FIELDS:
-        assert ingest._COLUMN_ALIASES[field]
+    for field in REQUIRED_FIELDS:
+        assert COLUMN_ALIASES[field]
 
 
 def test_the_row_builder_produces_every_header(tmp_path):

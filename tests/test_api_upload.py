@@ -25,27 +25,27 @@ class TestUpload:
 
     def test_the_rows_land_in_the_database(self, client, people, storage):
         fx.upload(client, people["admin"]["headers"], good_rows())
-        with storage.get_conn() as conn:
+        with storage.connection() as conn:
             assert conn.execute("SELECT COUNT(*) AS n FROM attendance").fetchone()["n"] == 3
             assert conn.execute("SELECT COUNT(*) AS n FROM employees").fetchone()["n"] == 2
 
     def test_a_late_arrival_is_classified(self, client, people, storage):
         fx.upload(client, people["admin"]["headers"], [fx.row(time_in="09:40", time_out="17:30")])
-        with storage.get_conn() as conn:
+        with storage.connection() as conn:
             r = conn.execute("SELECT code, late_min FROM attendance").fetchone()
         assert r["code"] == "L" and r["late_min"] == 25
 
     def test_uploading_the_same_file_twice_does_not_duplicate_rows(self, client, people, storage):
         fx.upload(client, people["admin"]["headers"], good_rows())
         fx.upload(client, people["admin"]["headers"], good_rows())
-        with storage.get_conn() as conn:
+        with storage.connection() as conn:
             assert conn.execute("SELECT COUNT(*) AS n FROM attendance").fetchone()["n"] == 3
             assert conn.execute("SELECT COUNT(*) AS n FROM upload_batches").fetchone()["n"] == 2
 
     def test_a_later_upload_overwrites_the_same_day(self, client, people, storage):
         fx.upload(client, people["admin"]["headers"], [fx.row(time_in="09:00")])
         fx.upload(client, people["admin"]["headers"], [fx.row(time_in="10:00")])
-        with storage.get_conn() as conn:
+        with storage.connection() as conn:
             r = conn.execute("SELECT code, late_min FROM attendance").fetchall()
         assert len(r) == 1 and r[0]["code"] == "L" and r[0]["late_min"] == 45
 
@@ -96,7 +96,7 @@ class TestUpload:
 
     def test_nothing_is_stored_when_a_non_admin_tries(self, client, people, storage):
         fx.upload(client, people["manager"]["headers"], good_rows())
-        with storage.get_conn() as conn:
+        with storage.connection() as conn:
             assert conn.execute("SELECT COUNT(*) AS n FROM attendance").fetchone()["n"] == 0
 
 
@@ -129,7 +129,7 @@ class TestDeleteUpload:
         d = client.delete(f"/api/uploads/{batch}", headers=people["admin"]["headers"])
         assert d.status_code == 200 and d.json() == {"deleted": batch, "attendance_rows_deleted": 3}
         assert client.get("/api/uploads", headers=people["admin"]["headers"]).json() == []
-        with storage.get_conn() as conn:
+        with storage.connection() as conn:
             assert conn.execute("SELECT COUNT(*) AS n FROM attendance").fetchone()["n"] == 0
 
     def test_rows_overwritten_by_a_later_upload_are_left_alone(self, client, people, storage):
@@ -138,7 +138,7 @@ class TestDeleteUpload:
         first = [b for b in client.get("/api/uploads", headers=people["admin"]["headers"]).json() if b["filename"] == "first.xlsx"][0]["id"]
         d = client.delete(f"/api/uploads/{first}", headers=people["admin"]["headers"])
         assert d.json()["attendance_rows_deleted"] == 2
-        with storage.get_conn() as conn:
+        with storage.connection() as conn:
             assert conn.execute("SELECT COUNT(*) AS n FROM attendance").fetchone()["n"] == 1
 
     def test_unknown_batch_is_a_404(self, client, people):
@@ -158,7 +158,7 @@ class TestDeleteUpload:
         fx.upload(client, people["admin"]["headers"], good_rows())
         batch = client.get("/api/uploads", headers=people["admin"]["headers"]).json()[0]["id"]
         client.delete(f"/api/uploads/{batch}", headers=people["admin"]["headers"])
-        with storage.get_conn() as conn:
+        with storage.connection() as conn:
             assert conn.execute("SELECT COUNT(*) AS n FROM employees").fetchone()["n"] == 2
 
     @pytest.mark.parametrize("who", ["manager", "hod"])

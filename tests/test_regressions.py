@@ -21,8 +21,8 @@ import datetime
 
 import pytest
 
-import analytics_core as ac
-import ingest
+from app.domain.attendance import AttendanceClassifier
+from app.repositories.attendance import AttendanceRepository
 from tests import fixtures as fx
 from tests.fixtures import row, save_export
 
@@ -36,22 +36,20 @@ def iso(offset):
 def test_an_overnight_shift_counts_as_hours_worked_not_negative_hours(storage):
     fx.add_employee(storage, "W", "Wasim", "IT")
     fx.add_day(storage, "W", "2026-08-17", "P", time_in="22:00:00", time_out="06:00:00")
-    (week,) = ac.employee_weekly_hours("W", "2026-08-10", "2026-08-31")
+    with storage.connection() as conn:
+        (week,) = AttendanceRepository(conn).weekly_hours("W", "2026-08-10", "2026-08-31")
     assert week["totalHours"] == 8.0
 
 
 def test_an_early_bird_on_a_shift_ending_before_a_quarter_past_five_is_not_flagged_for_leaving_at_shift_end():
     import datetime as dt
-    code, late, early, ot = ingest._classify("DAY", dt.time(8, 0), dt.time(16, 0), dt.time(8, 0), dt.time(16, 0), "")
+    code, late, early, ot = AttendanceClassifier().classify("DAY", dt.time(8, 0), dt.time(16, 0), dt.time(8, 0), dt.time(16, 0), "")
     assert (code, early) == ("P", 0)
 
 
 # ---------------------------------------------------------------------------------------------------------------
 # Through the API
 # ---------------------------------------------------------------------------------------------------------------
-import analytics_core  # noqa: E402
-
-
 @pytest.mark.parametrize("path", ["/api/overview", "/api/analytics", "/api/departments/Finance",
                                   "/api/employees/G1"])
 def test_a_malformed_period_is_a_client_error(client, people, dataset, path):
@@ -62,7 +60,7 @@ def test_a_malformed_period_is_a_client_error(client, people, dataset, path):
 def test_an_unexpected_error_still_carries_the_security_and_cors_headers(client, people, monkeypatch):
     def boom(*a, **k):
         raise ZeroDivisionError("bug")
-    monkeypatch.setattr(analytics_core, "employee_rows", boom)
+    monkeypatch.setattr(AttendanceRepository, "employee_stats", boom)
     r = client.get("/api/overview", headers={**people["admin"]["headers"], "Origin": "http://localhost:5173"})
     assert r.status_code == 500
     assert r.headers.get("x-content-type-options") == "nosniff"
@@ -111,7 +109,7 @@ def test_the_same_day_twice_in_one_file_keeps_the_later_row(client, people, stor
     r = fx.upload(client, people["admin"]["headers"],
                   [row("7", date="2026-08-21", time_in="09:00"), row("7", date="2026-08-21", time_in="10:00")])
     assert r.status_code == 200
-    with storage.get_conn() as conn:
+    with storage.connection() as conn:
         assert conn.execute("SELECT time_in FROM attendance").fetchone()["time_in"] == "10:00:00"
 
 

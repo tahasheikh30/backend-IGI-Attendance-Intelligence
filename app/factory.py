@@ -1,0 +1,60 @@
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.api.errors import register_exception_handlers
+from app.api.routers import analytics, auth, departments, employees, health, overview, periods, uploads, users
+from app.config import Settings
+from app.container import Container
+from app.middleware.error_handling import CatchAllErrorMiddleware
+from app.middleware.rate_limit import RateLimitMiddleware
+from app.middleware.security_headers import SecurityHeadersMiddleware
+
+logger = logging.getLogger("attendance-api")
+
+# Registration order is the match order for routes that could shadow each other, so each router
+# keeps its own literal-before-parameter ordering (see departments.py and employees.py).
+ROUTERS = (health, auth, uploads, periods, overview, departments, employees, analytics, users)
+
+
+def create_app(container: Container | None = None) -> FastAPI:
+    """Build the application. Pass a ``Container`` to control its dependencies (tests do); by
+    default one is built from the environment."""
+    container = container or Container(Settings.from_env())
+    settings = container.settings
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        container.database.init_schema()  # idempotent; also fails fast if the database is unreachable
+        yield
+        container.close()
+
+    app = FastAPI(title="Attendance Intelligence API", lifespan=lifespan)
+    app.state.container = container
+    register_exception_handlers(app)
+
+    if settings.cors_allows_any_origin:
+        logger.warning(
+            "CORS_ORIGINS is not set -- allowing requests from any origin. Set CORS_ORIGINS to your "
+            "frontend's real domain(s) before this handles production traffic."
+        )
+
+    # add_middleware() stacks outward-in: the LAST one added is the OUTERMOST (first to see a request,
+    # last to touch a response). CORS goes last so it wraps everything, error responses included, and
+    # always answers preflight OPTIONS requests and attaches Access-Control-* headers.
+    app.add_middleware(CatchAllErrorMiddleware)
+    app.add_middleware(SecurityHeadersMiddleware)
+    app.add_middleware(RateLimitMiddleware, limiter=container.rate_limiter)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(settings.cors_origins),
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    for module in ROUTERS:
+        app.include_router(module.router)
+    return app

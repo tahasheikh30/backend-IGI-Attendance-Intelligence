@@ -2,18 +2,24 @@
 The application as a whole: the health check, which routes are public, route order, CORS, the catch-all error
 handler, and the deployment files that point at all of this.
 """
-import importlib.util
 import json
 import logging
 import re
+import types
 from pathlib import Path
 
 import pytest
 from fastapi.routing import APIRoute
 
-import analytics_core
-import auth
 import main
+from app.api.dependencies import get_current_user, require_admin
+from app.config import Settings
+from app.container import Container
+from app.core.clock import FixedClock
+from app.factory import create_app
+from app.repositories.attendance import AttendanceRepository
+from app.services.auth import PasswordHasher
+from tests.conftest import JWT_SECRET, _TEST_DB
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -31,15 +37,13 @@ def dependency_calls(dependant):
 
 
 def load_app_copy(monkeypatch, cors):
-    """A second copy of main.py with CORS_ORIGINS set as given (the setting is read when the module loads)."""
-    if cors is None:
-        monkeypatch.delenv("CORS_ORIGINS", raising=False)
-    else:
-        monkeypatch.setenv("CORS_ORIGINS", cors)
-    spec = importlib.util.spec_from_file_location("main_copy", ROOT / "main.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    """A second application built with CORS_ORIGINS set as given (read from the environment, as in production)."""
+    env = {"DATABASE_URL": _TEST_DB, "JWT_SECRET": JWT_SECRET}
+    if cors is not None:
+        env["CORS_ORIGINS"] = cors
+    settings = Settings.from_env(env)
+    container = Container(settings, clock=FixedClock("2026-10-26"), hasher=PasswordHasher(rounds=4))
+    return types.SimpleNamespace(app=create_app(container), _origins=list(settings.cors_origins))
 
 
 class TestHealth:
@@ -47,9 +51,8 @@ class TestHealth:
         r = client.get("/api/health")
         assert r.status_code == 200 and r.json() == {"status": "ok"}
 
-    def test_does_not_touch_the_database(self, client, monkeypatch):
-        import db
-        monkeypatch.setattr(db, "_get_pool", lambda: (_ for _ in ()).throw(RuntimeError("no database")))
+    def test_does_not_touch_the_database(self, client, container, monkeypatch):
+        monkeypatch.setattr(container.database, "_get_pool", lambda: (_ for _ in ()).throw(RuntimeError("no database")))
         assert client.get("/api/health").status_code == 200
 
     def test_only_get_is_allowed(self, client):
@@ -66,7 +69,7 @@ class TestWhichRoutesArePublic:
     }
 
     def test_every_api_route_requires_a_session_except_login_and_health(self):
-        guards = {auth.get_current_user, auth.require_auth, auth.require_admin}
+        guards = {get_current_user, require_admin}
         unprotected = {r.path for r in routes() if not guards & set(dependency_calls(r.dependant))}
         assert unprotected <= {"/api/health", "/api/auth/login"}, unprotected - {"/api/health", "/api/auth/login"}
         assert unprotected == {"/api/health", "/api/auth/login"}
@@ -79,7 +82,7 @@ class TestWhichRoutesArePublic:
     def test_exactly_these_routes_are_admin_only(self):
         found = set()
         for r in routes():
-            if auth.require_admin in dependency_calls(r.dependant):
+            if require_admin in dependency_calls(r.dependant):
                 found |= {(m, r.path) for m in r.methods}
         assert found == self.ADMIN_ONLY
 
@@ -120,7 +123,7 @@ class TestCatchAllErrorHandler:
     def boom(self, monkeypatch):
         def explode(*a, **k):
             raise ZeroDivisionError("secret internal detail at /srv/app/analytics_core.py")
-        monkeypatch.setattr(analytics_core, "employee_rows", explode)
+        monkeypatch.setattr(AttendanceRepository, "employee_stats", explode)
 
     def test_an_unexpected_error_is_a_generic_500(self, client, people, monkeypatch):
         self.boom(monkeypatch)
@@ -156,10 +159,9 @@ class TestCatchAllErrorHandler:
         monkeypatch.undo()
         assert client.get("/api/health").status_code == 200
 
-    def test_a_database_failure_is_a_generic_500_too(self, client, people, monkeypatch):
-        import db
-        monkeypatch.setattr(db, "_pool", None)
-        monkeypatch.setattr(db, "DATABASE_URL", None)
+    def test_a_database_failure_is_a_generic_500_too(self, client, people, container, monkeypatch):
+        monkeypatch.setattr(container.database, "_pool", None)
+        monkeypatch.setattr(container.database, "_dsn", None)
         r = client.get("/api/me", headers=people["admin"]["headers"])
         assert r.status_code == 500 and "DATABASE_URL" not in r.text
 
