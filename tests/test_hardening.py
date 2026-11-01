@@ -202,3 +202,19 @@ class TestResponsesAreNotCached:
 
     def test_errors_are_marked_too(self, client):
         assert client.get("/api/me").headers["cache-control"] == "no-store"
+
+
+class TestEverySignInIsItsOwnSession:
+    def test_two_logins_in_the_same_second_get_different_tokens(self):
+        tokens = TokenService(JWT_SECRET, 12)
+        a, b = tokens.issue(1, "u", "hash"), tokens.issue(1, "u", "hash")
+        assert a != b
+
+    def test_so_they_do_not_share_a_rate_limit_budget(self, client, people, container):
+        container.session_limiter.limit = 3
+        one = post_login(client, "hr-admin", PASSWORD, ip="198.51.100.1").json()["access_token"]
+        two = post_login(client, "hr-admin", PASSWORD, ip="198.51.100.2").json()["access_token"]
+        for _ in range(5):
+            client.get("/api/me", headers={"Authorization": f"Bearer {one}", "x-forwarded-for": "198.51.100.1"})
+        assert client.get("/api/me", headers={"Authorization": f"Bearer {one}", "x-forwarded-for": "198.51.100.1"}).status_code == 429
+        assert client.get("/api/me", headers={"Authorization": f"Bearer {two}", "x-forwarded-for": "198.51.100.2"}).status_code == 200

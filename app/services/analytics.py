@@ -8,6 +8,7 @@ reads. Calculations live in ``app.domain`` and SQL in ``app.repositories``.
 
 from collections.abc import Sequence
 
+from app.core.cache import ResultCache
 from app.domain.access import CurrentUser
 from app.domain.scoring import AnomalyScorer
 from app.domain.stats import Cohort, EmployeeStats, WeeklyHours, totals_by_department
@@ -16,6 +17,7 @@ from app.domain.window import TimeWindow, WindowResolver
 from app.exceptions import BadRequestError, NotFoundError
 from app.repositories.filters import EmployeeScope
 from app.repositories.unit_of_work import UnitOfWork, UnitOfWorkFactory
+from app.services.data_version import DataVersion
 
 CHRONIC_LATE_PCT = 60
 ANALYTICS_MIN_SCHEDULED_DAYS = 10  # a rate over fewer days is too noisy to rank anyone by
@@ -24,10 +26,20 @@ DEPARTMENT_COMPARISON_LIMIT = 6
 
 
 class AnalyticsService:
-    def __init__(self, uow_factory: UnitOfWorkFactory, windows: WindowResolver, scorer: AnomalyScorer) -> None:
+    def __init__(
+        self,
+        uow_factory: UnitOfWorkFactory,
+        windows: WindowResolver,
+        scorer: AnomalyScorer,
+        cache: ResultCache | None = None,
+        data_version: DataVersion | None = None,
+    ) -> None:
         self._uow_factory = uow_factory
         self._windows = windows
         self._scorer = scorer
+        # Without a cache every call recomputes (what the unit tests of the maths want).
+        self._cache = cache
+        self._data_version = data_version
 
     # -- shared steps -----------------------------------------------------------------------
 
@@ -37,8 +49,25 @@ class AnalyticsService:
         except ValueError as exc:
             raise BadRequestError(str(exc)) from None
 
-    def _scored_stats(self, uow: UnitOfWork, window: TimeWindow, scope: EmployeeScope) -> list[EmployeeStats]:
-        return self._scorer.score(uow.attendance.employee_stats(window.start, window.end, scope))
+    def _cached(self, key: tuple, compute):
+        """Answers are shared between users, so the key must hold everything the answer depends on:
+        the data version, the window and the access scope. Access is checked BEFORE calling this."""
+        if self._cache is None or self._data_version is None:
+            return compute()
+        return self._cache.get_or_compute((self._data_version.current(), *key), compute)
+
+    def _scored_stats(
+        self, window: TimeWindow, scope: EmployeeScope, uow: UnitOfWork | None = None
+    ) -> list[EmployeeStats]:
+        """Scored stats for ``scope``, worst first. Read-only: the list is shared between requests."""
+
+        def compute() -> list[EmployeeStats]:
+            if uow is not None:
+                return self._scorer.score(uow.attendance.employee_stats(window.start, window.end, scope))
+            with self._uow_factory() as own:
+                return self._scorer.score(own.attendance.employee_stats(window.start, window.end, scope))
+
+        return self._cached(("scored", window, scope), compute)
 
     def _peer_stats(self, uow: UnitOfWork, employee: dict, window: TimeWindow) -> list[EmployeeStats]:
         """Scores for the employee's own department IN THEIR OWN COMPANY: the population the
@@ -47,7 +76,7 @@ class AnalyticsService:
             scope = EmployeeScope.of(dept=employee["dept"], company=employee["company"])
         else:
             scope = EmployeeScope.of(dept_scope=[("", employee["dept"])])
-        return self._scored_stats(uow, window, scope)
+        return self._scored_stats(window, scope, uow)
 
     @staticmethod
     def _weekly_hours(uow: UnitOfWork, emp_no: str, window: TimeWindow) -> list[WeeklyHours]:
@@ -72,8 +101,7 @@ class AnalyticsService:
             company=company if unrestricted else None, dept_scope=dept_scope, company_scope=company_scope
         )
 
-        with self._uow_factory() as uow:
-            employees = self._scored_stats(uow, window, scope)
+        employees = self._scored_stats(window, scope)
 
         cohort = Cohort(employees)
         departments = [
@@ -122,8 +150,7 @@ class AnalyticsService:
         company = user.effective_company(company)
         user.assert_department_access(dept, company)
         window = self.resolve_window(days, period)
-        with self._uow_factory() as uow:
-            employees = self._scored_stats(uow, window, EmployeeScope.of(dept=dept, company=company))
+        employees = self._scored_stats(window, EmployeeScope.of(dept=dept, company=company))
         if not employees:
             raise NotFoundError(f"No data for department '{dept}' in this window")
         return company, window, employees
@@ -207,6 +234,11 @@ class AnalyticsService:
         company_scope = user.narrow_company_scope(company)
         scope = EmployeeScope.of(dept, company, dept_scope, company_scope)
 
+        return self._cached(
+            ("analytics", window, scope, company), lambda: self._build_analytics(window, scope, company)
+        )
+
+    def _build_analytics(self, window: TimeWindow, scope: EmployeeScope, company: str | None) -> dict:
         with self._uow_factory() as uow:
             # Two scans of the attendance table in total, however many charts the page shows:
             # per-day totals (charts) and per-employee totals (rankings).
