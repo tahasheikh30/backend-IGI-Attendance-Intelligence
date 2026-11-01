@@ -49,6 +49,7 @@ class Container:
         self.hasher = hasher or PasswordHasher()
         self.tokens = TokenService(settings.jwt_secret, settings.token_expire_hours)
         self.login_throttle = LoginThrottle(settings.max_failed_logins, settings.lockout_seconds)
+        self.account_throttle = LoginThrottle(settings.max_failed_logins * 2, settings.lockout_seconds)
         self.rate_limiter = SlidingWindowLimiter(settings.rate_limit_requests, settings.rate_limit_window_seconds)
 
         # Domain objects.
@@ -57,7 +58,7 @@ class Container:
         calendar = PayPeriodCalendar(self.clock)
 
         # Application services.
-        self.auth = AuthService(self.uow_factory, self.hasher, self.tokens, self.login_throttle)
+        self.auth = AuthService(self.uow_factory, self.hasher, self.tokens, self.login_throttle, self.account_throttle)
         self.users = UserService(self.uow_factory, self.hasher, self.clock)
         self.directory = DirectoryService(self.uow_factory)
         self.analytics = AnalyticsService(self.uow_factory, windows, scorer)

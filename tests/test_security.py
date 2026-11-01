@@ -54,6 +54,8 @@ EXPECTED_HEADERS = {
     "referrer-policy": "strict-origin-when-cross-origin",
     "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
     "strict-transport-security": "max-age=63072000; includeSubDomains",
+    "cache-control": "no-store",
+    "permissions-policy": "camera=(), microphone=(), geolocation=(), payment=()",
 }
 
 

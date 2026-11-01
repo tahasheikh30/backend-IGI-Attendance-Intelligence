@@ -8,6 +8,9 @@ SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
     # Only takes effect once a request has reached the app over HTTPS (Railway, Render and Vercel
     # terminate TLS in front of it); browsers ignore it over plain HTTP, so always sending it is harmless.
+    # Responses hold personal attendance data: never let a browser or shared proxy keep a copy.
+    "Cache-Control": "no-store",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
     "Strict-Transport-Security": "max-age=63072000; includeSubDomains",
 }
 
