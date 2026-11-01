@@ -1,0 +1,62 @@
+"""
+Runtime configuration, read once from the environment.
+
+``Settings`` is an immutable value object so it can be passed around and
+overridden in tests without touching ``os.environ``. Nothing here connects to
+anything: a missing ``DATABASE_URL`` or ``JWT_SECRET`` is reported by the
+component that needs it, at the moment it first does, so the process can still
+boot and answer ``/api/health``.
+"""
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+MEGABYTE = 1024 * 1024
+
+
+def _parse_origins(raw: str) -> tuple[str, ...]:
+    """'*' (or nothing) allows every origin; otherwise a comma separated allow-list."""
+    if raw.strip() == "*":
+        return ("*",)
+    return tuple(o.strip() for o in raw.split(",") if o.strip())
+
+
+@dataclass(frozen=True)
+class Settings:
+    database_url: str | None = None
+    jwt_secret: str | None = None
+    token_expire_hours: float = 12.0
+    cors_origins: tuple[str, ...] = ("*",)
+
+    # Database pool. psycopg2 keeps at most `db_pool_min` idle connections open
+    # and never opens more than `db_pool_max`; callers beyond that wait up to
+    # `db_acquire_timeout` seconds for a free one instead of failing.
+    db_pool_min: int = 1
+    db_pool_max: int = 10
+    db_acquire_timeout: float = 30.0
+
+    max_upload_bytes: int = 25 * MEGABYTE  # generous for an attendance export, guards against abuse
+    retention_days: int = 365  # how far back a rolling "last N days" window may reach
+
+    rate_limit_requests: int = 120  # per client IP ...
+    rate_limit_window_seconds: int = 60  # ... per rolling window
+    max_failed_logins: int = 5
+    lockout_seconds: int = 15 * 60
+
+    @property
+    def cors_allows_any_origin(self) -> bool:
+        return self.cors_origins == ("*",)
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
+        env = os.environ if env is None else env
+        return cls(
+            database_url=env.get("DATABASE_URL"),
+            jwt_secret=env.get("JWT_SECRET"),
+            token_expire_hours=float(env.get("TOKEN_EXPIRE_HOURS", "12")),
+            cors_origins=_parse_origins(env.get("CORS_ORIGINS", "*")),
+            db_pool_min=int(env.get("DB_POOL_MIN", "1")),
+            db_pool_max=int(env.get("DB_POOL_MAX", "10")),
+            db_acquire_timeout=float(env.get("DB_ACQUIRE_TIMEOUT", "30")),
+        )

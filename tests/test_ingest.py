@@ -6,18 +6,33 @@ import datetime
 
 import pytest
 
-import ingest
+from app.core.clock import FixedClock
+from app.repositories.unit_of_work import UnitOfWork
+from app.services.ingest import AttendanceExportParser, IngestService
 from tests import fixtures as fx
 from tests.fixtures import row, save_export
 
+_DB = None
+
+
+@pytest.fixture(autouse=True)
+def _bind(storage):
+    global _DB
+    _DB = storage
+
+
+def ingest_file(path, filename):
+    service = IngestService(lambda: UnitOfWork(_DB), AttendanceExportParser(), FixedClock("2026-10-26"))
+    return service.ingest_file(path, filename)
+
 
 def q(db, sql, params=()):
-    with db.get_conn() as conn:
+    with db.connection() as conn:
         return conn.execute(sql, params).fetchall()
 
 
 def load(db, tmp_path, rows, name="export.xlsx", headers=None):
-    return ingest.ingest_file(save_export(tmp_path, rows, name, headers), name)
+    return ingest_file(save_export(tmp_path, rows, name, headers), name)
 
 
 class TestSummary:
@@ -224,7 +239,7 @@ class TestRejectedFiles:
         p = tmp_path / "bad.xlsx"
         p.write_bytes(b"this is not a zip file")
         with pytest.raises(Exception):
-            ingest.ingest_file(str(p), "bad.xlsx")
+            ingest_file(str(p), "bad.xlsx")
 
     def test_only_the_first_sheet_is_read(self, storage, tmp_path):
         wb = fx.make_workbook([row("1001")])
@@ -233,7 +248,7 @@ class TestRejectedFiles:
         second.append([row("9999").get(h) for h in fx.HEADERS])
         path = tmp_path / "two.xlsx"
         wb.save(path)
-        out = ingest.ingest_file(str(path), "two.xlsx")
+        out = ingest_file(str(path), "two.xlsx")
         assert out["employees_seen"] == 1
         assert q(storage, "SELECT emp_no FROM employees")[0]["emp_no"] == "1001"
 
@@ -242,5 +257,5 @@ class TestRejectedFiles:
         wb.active["A2"] = "=1000+1"        # never calculated, so openpyxl has no cached value for it
         path = tmp_path / "f.xlsx"
         wb.save(path)
-        out = ingest.ingest_file(str(path), "f.xlsx")
+        out = ingest_file(str(path), "f.xlsx")
         assert out["rows_ingested"] == 0          # no cached value: the employee number is empty, so the row is skipped

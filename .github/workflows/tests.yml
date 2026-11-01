@@ -30,4 +30,4 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-dev.txt
       - run: pip install -r requirements-dev.txt
-      - run: pytest --cov=. --cov-report=term-missing
+      - run: pytest --cov=app --cov=main --cov-report=term-missing

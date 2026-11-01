@@ -1,15 +1,14 @@
 """Response security headers and the per IP rate limit that wraps every route."""
-import types
-
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-import security
-from security import RateLimitMiddleware, SecurityHeadersMiddleware
+from app.config import Settings
+from app.middleware.rate_limit import RateLimitMiddleware, SlidingWindowLimiter
+from app.middleware.security_headers import SECURITY_HEADERS, SecurityHeadersMiddleware
 
 
-def mini_app(*middleware):
+def mini_app(*middleware, limiter=None):
     app = FastAPI()
 
     @app.get("/ok")
@@ -29,15 +28,24 @@ def mini_app(*middleware):
         raise HTTPException(403, "no")
 
     for m in middleware:
-        app.add_middleware(m)
-    return TestClient(app, raise_server_exceptions=False)
+        if m is RateLimitMiddleware:
+            app.add_middleware(m, limiter=limiter)
+        else:
+            app.add_middleware(m)
+    client = TestClient(app, raise_server_exceptions=False)
+    client.limiter = limiter
+    return client
 
 
 @pytest.fixture
-def clock(monkeypatch):
-    now = [1_800_000_000.0]
-    monkeypatch.setattr(security, "time", types.SimpleNamespace(time=lambda: now[0]))
-    return now
+def clock():
+    """The time the limiter sees. `clock[0]` is the current time in seconds; advance it by hand."""
+    return [1_800_000_000.0]
+
+
+def limited(clock, limit=120, window=60):
+    """A tiny app behind a rate limiter whose clock is under the test's control."""
+    return mini_app(RateLimitMiddleware, limiter=SlidingWindowLimiter(limit, window, now=lambda: clock[0]))
 
 
 EXPECTED_HEADERS = {
@@ -50,6 +58,9 @@ EXPECTED_HEADERS = {
 
 
 class TestSecurityHeaders:
+    def test_the_constant_and_the_expectations_agree(self):
+        assert {k.lower(): v for k, v in SECURITY_HEADERS.items()} == EXPECTED_HEADERS
+
     def test_every_header_is_set_on_a_normal_response(self):
         r = mini_app(SecurityHeadersMiddleware).get("/ok")
         for name, value in EXPECTED_HEADERS.items():
@@ -80,10 +91,11 @@ class TestSecurityHeaders:
 
 class TestRateLimit:
     def test_the_limits_are_120_requests_per_minute(self):
-        assert security.RATE_LIMIT_REQUESTS == 120 and security.RATE_LIMIT_WINDOW_SECONDS == 60
+        settings = Settings()
+        assert settings.rate_limit_requests == 120 and settings.rate_limit_window_seconds == 60
 
     def test_the_first_120_requests_pass_and_the_121st_is_refused(self, clock):
-        c = mini_app(RateLimitMiddleware)
+        c = limited(clock)
         assert all(c.get("/ok").status_code == 200 for _ in range(120))
         r = c.get("/ok")
         assert r.status_code == 429
@@ -91,27 +103,27 @@ class TestRateLimit:
         assert r.headers["retry-after"] == "60"
 
     def test_every_route_and_method_counts_toward_the_same_limit(self, clock):
-        c = mini_app(RateLimitMiddleware)
+        c = limited(clock)
         for i in range(120):
             c.get("/ok") if i % 2 else c.post("/post")
         assert c.get("/denied").status_code == 429
 
     def test_the_health_check_is_never_limited_and_never_counted(self, clock):
-        c = mini_app(RateLimitMiddleware)
+        c = limited(clock)
         assert all(c.get("/api/health").status_code == 200 for _ in range(500))
         assert all(c.get("/ok").status_code == 200 for _ in range(120))
         assert c.get("/ok").status_code == 429
         assert c.get("/api/health").status_code == 200      # still answers while everything else is limited
 
     def test_a_minute_of_quiet_lets_the_client_back_in(self, clock):
-        c = mini_app(RateLimitMiddleware)
+        c = limited(clock)
         for _ in range(121):
             c.get("/ok")
         clock[0] += 61
         assert c.get("/ok").status_code == 200
 
     def test_the_window_slides_rather_than_resetting_on_the_minute(self, clock):
-        c = mini_app(RateLimitMiddleware)
+        c = limited(clock)
         for _ in range(60):
             c.get("/ok")
         clock[0] += 30
@@ -122,25 +134,25 @@ class TestRateLimit:
         assert c.get("/ok").status_code == 200
 
     def test_a_request_exactly_a_minute_old_no_longer_counts(self, clock):
-        c = mini_app(RateLimitMiddleware)
+        c = limited(clock)
         for _ in range(120):
             c.get("/ok")
         clock[0] += 60
         assert c.get("/ok").status_code == 200
 
     def test_refused_requests_are_counted_in_the_log_but_expire_like_any_other(self, clock):
-        c = mini_app(RateLimitMiddleware)
+        c = limited(clock)
         for _ in range(121):
             c.get("/ok")
         clock[0] += 30
         assert c.get("/ok").status_code == 429
-        assert len(security._request_log["testclient"]) == 122      # the refused request was recorded
+        assert len(c.limiter._hits["testclient"]) == 122      # the refused request was recorded
         clock[0] += 31                                              # the first 121 are now a minute old
         assert c.get("/ok").status_code == 200
-        assert len(security._request_log["testclient"]) == 2
+        assert len(c.limiter._hits["testclient"]) == 2
 
     def test_continuous_hammering_keeps_the_block_in_place(self, clock):
-        c = mini_app(RateLimitMiddleware)
+        c = limited(clock)
         for _ in range(121):
             c.get("/ok")
         for _ in range(5):
@@ -149,36 +161,36 @@ class TestRateLimit:
                 assert c.get("/ok").status_code == 429
 
     def test_each_client_address_has_its_own_budget(self, clock):
-        c = mini_app(RateLimitMiddleware)
+        c = limited(clock)
         for _ in range(121):
             c.get("/ok", headers={"x-forwarded-for": "203.0.113.1"})
         assert c.get("/ok", headers={"x-forwarded-for": "203.0.113.1"}).status_code == 429
         assert c.get("/ok", headers={"x-forwarded-for": "203.0.113.2"}).status_code == 200
 
     def test_the_first_forwarded_address_is_the_client_and_it_is_trimmed(self, clock):
-        c = mini_app(RateLimitMiddleware)
+        c = limited(clock)
         for i in range(121):
             c.get("/ok", headers={"x-forwarded-for": f"  203.0.113.1 , 10.0.0.{i}"})
         assert c.get("/ok", headers={"x-forwarded-for": "203.0.113.1"}).status_code == 429
 
     def test_without_a_forwarded_header_the_connection_address_is_used(self, clock):
-        c = mini_app(RateLimitMiddleware)
+        c = limited(clock)
         for _ in range(121):
             c.get("/ok")
         assert c.get("/ok").status_code == 429
-        assert set(security._request_log) == {"testclient"}
+        assert set(c.limiter._hits) == {"testclient"}
 
     def test_old_entries_are_dropped_from_the_log_as_the_client_comes_back(self, clock):
-        c = mini_app(RateLimitMiddleware)
+        c = limited(clock)
         for _ in range(50):
             c.get("/ok")
         clock[0] += 120
         c.get("/ok")
-        assert len(security._request_log["testclient"]) == 1
+        assert len(c.limiter._hits["testclient"]) == 1
 
     def test_a_refusal_is_logged(self, clock, caplog):
         import logging
-        c = mini_app(RateLimitMiddleware)
+        c = limited(clock)
         with caplog.at_level(logging.WARNING, logger="security"):
             for _ in range(121):
                 c.get("/ok")
@@ -200,3 +212,56 @@ class TestRateLimit:
         for _ in range(4):
             assert client.post("/api/auth/login", json={"username": "hr-admin", "password": "bad"}).status_code == 401
         assert client.get("/api/health").status_code == 200
+
+
+class TestSlidingWindowLimiter:
+    """The limiter on its own, with no web app around it."""
+
+    def make(self, clock, limit=3, window=10):
+        return SlidingWindowLimiter(limit, window, now=lambda: clock[0])
+
+    def test_allows_up_to_the_limit_then_refuses(self, clock):
+        lim = self.make(clock)
+        assert [lim.hit("a") for _ in range(5)] == [True, True, True, False, False]
+
+    def test_each_key_has_its_own_budget(self, clock):
+        lim = self.make(clock, limit=1)
+        assert lim.hit("a") and lim.hit("b") and not lim.hit("a")
+
+    def test_the_window_slides(self, clock):
+        lim = self.make(clock, limit=2, window=10)
+        lim.hit("a")                       # t=0
+        clock[0] += 6
+        lim.hit("a")                       # t=6: that is two inside the window, the limit
+        clock[0] += 5                      # t=11: the t=0 hit has aged out, the t=6 one has not
+        assert lim.hit("a")                # t=6 and t=11
+        assert not lim.hit("a")            # a third inside the window
+
+    def test_a_refused_hit_still_counts_so_hammering_keeps_the_block(self, clock):
+        lim = self.make(clock, limit=1, window=10)
+        assert lim.hit("a") and not lim.hit("a")
+        clock[0] += 6
+        assert not lim.hit("a")            # the refused hit at t=0 is still inside the window
+        clock[0] += 5
+        assert not lim.hit("a")            # and so is the one at t=6
+
+    def test_reset_clears_everything(self, clock):
+        lim = self.make(clock, limit=1)
+        lim.hit("a")
+        lim.reset()
+        assert lim.hit("a")
+
+    def test_idle_clients_are_forgotten_once_the_table_is_large(self, clock):
+        lim = self.make(clock, limit=5, window=10)
+        for i in range(1100):
+            lim.hit(f"ip-{i}")
+        assert len(lim._hits) >= 1024
+        clock[0] += 11                    # every one of them is now idle
+        lim.hit("fresh")
+        assert set(lim._hits) == {"fresh"}
+
+    def test_the_table_does_not_grow_for_a_small_number_of_clients(self, clock):
+        lim = self.make(clock)
+        for i in range(10):
+            lim.hit(f"ip-{i}")
+        assert len(lim._hits) == 10

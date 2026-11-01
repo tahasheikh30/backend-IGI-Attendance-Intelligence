@@ -1,6 +1,7 @@
 """
-Shared fixtures. The app reads DATABASE_URL when `db` is imported and JWT_SECRET when a token is signed, so
-the settings are put in the environment here BEFORE anything from the app is imported.
+Shared fixtures. Every test gets its own ``Container`` (the app's composition root) built with explicit
+settings, a fixed clock and a cheap password hasher, so nothing is shared between tests and nothing needs
+monkey-patching.
 
 The tests need a PostgreSQL database to talk to, because that is what the app uses (the analytics queries use
 Postgres only features such as to_char, EXTRACT(EPOCH ...) and ::date casts). Point TEST_DATABASE_URL at an
@@ -19,8 +20,6 @@ secret, and a few go through POST /api/auth/login.
 import datetime
 import os
 import sys
-import time
-import types
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -33,9 +32,6 @@ if any(h in (_parsed.hostname or "") for h in _HOSTED) or "test" not in _parsed.
 
 JWT_SECRET = "test-secret-test-secret-test-secret-test-secret-1234"
 
-os.environ["DATABASE_URL"] = _TEST_DB
-os.environ["JWT_SECRET"] = JWT_SECRET
-os.environ["TOKEN_EXPIRE_HOURS"] = "12"
 os.environ.pop("CORS_ORIGINS", None)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -66,22 +62,6 @@ def bearer(uid, username="someone", **kw) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Freezing "today"
-# ---------------------------------------------------------------------------------------------------------------
-def freeze_today(monkeypatch, iso=FROZEN_TODAY) -> datetime.date:
-    """Make analytics_core and periods see `iso` as today. Only those two modules read today's date."""
-    import analytics_core
-    import periods
-    frozen = datetime.date.fromisoformat(iso)
-    fake_date = type("FrozenDate", (datetime.date,), {"today": classmethod(lambda cls: frozen)})
-    shim = types.SimpleNamespace(date=fake_date, timedelta=datetime.timedelta, datetime=datetime.datetime,
-                                 time=datetime.time, timezone=datetime.timezone)
-    monkeypatch.setattr(periods, "datetime", shim)
-    monkeypatch.setattr(analytics_core, "datetime", shim)
-    return frozen
-
-
-# ---------------------------------------------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------------------------------------------
 _schema_ready = False
@@ -89,53 +69,54 @@ _schema_ready = False
 ALL_TABLES = ("user_department_access, user_company_access, users, attendance, upload_batches, employees")
 
 
-@pytest.fixture(autouse=True)
-def fast_bcrypt(request, monkeypatch):
-    """bcrypt at its production work factor takes a quarter of a second per hash, which adds up over hundreds of
-    tests. Hash with 4 rounds here (the format and the verification are the same) unless a test asks otherwise."""
-    if request.node.get_closest_marker("real_bcrypt"):
-        return
-    import auth
-    real = bcrypt.gensalt
-    monkeypatch.setattr(auth.bcrypt, "gensalt", lambda rounds=4, prefix=b"2b": real(rounds=4, prefix=prefix))
+def make_settings(**overrides):
+    from app.config import Settings
+    return Settings(database_url=_TEST_DB, jwt_secret=JWT_SECRET, token_expire_hours=12.0, **overrides)
 
 
-@pytest.fixture(autouse=True)
-def fresh_limiters():
-    """The login lockout and the per IP rate limit are kept in process memory: start every test with them empty."""
-    import auth
-    import security
-    auth._failed_attempts.clear()
-    security._request_log.clear()
-    yield
-    auth._failed_attempts.clear()
-    security._request_log.clear()
+def make_container(*, today=FROZEN_TODAY, rounds=4, **settings):
+    """A Container wired for tests: fixed clock, `rounds` bcrypt work factor, the throwaway database."""
+    from app.container import Container
+    from app.core.clock import FixedClock
+    from app.services.auth import PasswordHasher
+    return Container(make_settings(**settings), clock=FixedClock(today), hasher=PasswordHasher(rounds=rounds))
 
 
 @pytest.fixture
-def storage():
-    """An empty database (tables emptied, ids restarted)."""
+def container(request):
+    """The app's dependencies, fresh for every test (so the login lockout and rate limit start empty).
+    bcrypt at its production work factor takes a quarter of a second per hash, which adds up over hundreds
+    of tests: hash with 4 rounds unless a test is marked `real_bcrypt`."""
+    rounds = 12 if request.node.get_closest_marker("real_bcrypt") else 4
+    c = make_container(rounds=rounds)
+    yield c
+    c.close()
+
+
+@pytest.fixture
+def storage(container):
+    """An empty database (tables emptied, ids restarted). It is the container's own Database."""
     global _schema_ready
-    import db
+    db = container.database
     if not _schema_ready:
-        db.init_db()
+        db.init_schema()
         _schema_ready = True
-    with db.get_conn() as conn:
-        conn.execute(f"TRUNCATE {ALL_TABLES} RESTART IDENTITY CASCADE")
+    with db.connection() as conn:
+        conn.run(f"TRUNCATE {ALL_TABLES} RESTART IDENTITY CASCADE")
     return db
 
 
 @pytest.fixture
-def today(monkeypatch):
-    return freeze_today(monkeypatch)
+def today(container):
+    return container.clock.today()
 
 
 @pytest.fixture
-def client(storage, today):
+def client(storage, container):
     """A test client for the real app on an empty database, with today frozen."""
     from fastapi.testclient import TestClient
-    import main
-    with TestClient(main.app, raise_server_exceptions=False) as c:
+    from app.factory import create_app
+    with TestClient(create_app(container), raise_server_exceptions=False) as c:
         yield c
 
 

@@ -68,7 +68,7 @@ class TestCreate:
 
     def test_the_password_is_stored_hashed(self, client, people, h, storage):
         new_user(client, h)
-        with storage.get_conn() as conn:
+        with storage.connection() as conn:
             stored = conn.execute("SELECT password_hash FROM users WHERE username='newbie'").fetchone()["password_hash"]
         assert stored != "long-enough-pw" and stored.startswith("$2")
 
@@ -112,7 +112,7 @@ class TestCreate:
     def test_nothing_is_created_when_validation_fails(self, client, people, h, storage):
         new_user(client, h, role="bad")
         new_user(client, h, password="x")
-        with storage.get_conn() as conn:
+        with storage.connection() as conn:
             assert conn.execute("SELECT COUNT(*) AS n FROM users WHERE username='newbie'").fetchone()["n"] == 0
 
     @pytest.mark.parametrize("who", ["manager", "hod"])
@@ -250,13 +250,13 @@ class TestDelete:
         r = client.delete(f"/api/users/{people['manager']['id']}", headers=h)
         assert r.status_code == 200 and r.json() == {"deleted": people["manager"]["id"]}
         assert "mgr-fin" not in [u["username"] for u in client.get("/api/users", headers=h).json()]
-        with storage.get_conn() as conn:
+        with storage.connection() as conn:
             n = conn.execute("SELECT COUNT(*) AS n FROM user_department_access WHERE user_id=%s", (people["manager"]["id"],)).fetchone()["n"]
         assert n == 0
 
     def test_removes_company_grants_too(self, client, people, h, storage):
         client.delete(f"/api/users/{people['hod']['id']}", headers=h)
-        with storage.get_conn() as conn:
+        with storage.connection() as conn:
             assert conn.execute("SELECT COUNT(*) AS n FROM user_company_access").fetchone()["n"] == 0
 
     def test_their_token_stops_working(self, client, people, h):

@@ -83,7 +83,7 @@ def upload(client, headers, rows, filename="export.xlsx", headers_row=None):
 # Direct database seeding (used by every test that is not about the spreadsheet itself)
 # ---------------------------------------------------------------------------------------------------------------
 def add_employee(db, emp_no, name, dept, company="IGI General", grade="G1", status="Active"):
-    with db.get_conn() as conn:
+    with db.connection() as conn:
         conn.execute("INSERT INTO employees (emp_no, name, dept, grade, status, company) VALUES (%s,%s,%s,%s,%s,%s)",
                      (emp_no, name, dept, grade, status, company))
 
@@ -97,7 +97,7 @@ def add_day(db, emp_no, date, code="P", late=0, early=0, ot=0, time_in=_UNSET, t
         time_out = None if code in ("M", "R", "H", "V") else _clock(1050 - early + ot)
     if day_name is _UNSET:
         day_name = datetime.date.fromisoformat(date).strftime("%A")
-    with db.get_conn() as conn:
+    with db.connection() as conn:
         conn.execute(
             "INSERT INTO attendance (emp_no, date, day_name, shift, shift_start, shift_end, time_in, time_out, "
             "late_min, early_min, ot_min, code, remarks, upload_batch_id) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
@@ -110,7 +110,7 @@ def _clock(minutes):
 
 
 def add_batch(db, filename="seed.xlsx", rows=0, employees=0, start=None, end=None):
-    with db.get_conn() as conn:
+    with db.connection() as conn:
         cur = conn.execute(
             "INSERT INTO upload_batches (filename, uploaded_at, period_start, period_end, row_count, employee_count) "
             "VALUES (%s,%s,%s,%s,%s,%s) RETURNING id",
@@ -123,7 +123,7 @@ def add_batch(db, filename="seed.xlsx", rows=0, employees=0, start=None, end=Non
 def add_user(db, username, role="manager", name=None, active=True, companies=(), departments=()):
     """Insert an account whose password is conftest.PASSWORD. Returns its details."""
     from tests.conftest import PASSWORD, _FAST_HASH
-    with db.get_conn() as conn:
+    with db.connection() as conn:
         cur = conn.execute(
             "INSERT INTO users (username, name, password_hash, role, active, created_at) "
             "VALUES (%s,%s,%s,%s,%s,%s) RETURNING id",
@@ -185,7 +185,7 @@ def day_iso(today, offset) -> str:
 
 def seed_dataset(db, today):
     """Insert EMPLOYEES and DAYS relative to `today`. Everything lands inside the last 30 days."""
-    with db.get_conn() as conn:
+    with db.connection() as conn:
         conn.executemany("INSERT INTO employees (emp_no, name, dept, grade, status, company) VALUES (%s,%s,%s,'G1','Active',%s)",
                          [(e, n, d, c) for e, n, d, c in EMPLOYEES])
         recs = []

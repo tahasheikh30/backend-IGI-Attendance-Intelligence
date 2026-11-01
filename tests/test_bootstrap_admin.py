@@ -1,26 +1,31 @@
-"""bootstrap_admin.py: the script that creates the first admin."""
-import sys
-
+"""app.cli.bootstrap_admin: the script that creates the first admin."""
 import bcrypt
 import pytest
 
-import bootstrap_admin
+from app.cli import bootstrap_admin
 from tests.conftest import PASSWORD
+
+_CONTAINER = None
+
+
+@pytest.fixture(autouse=True)
+def _bind(container):
+    global _CONTAINER
+    _CONTAINER = container
 
 
 def run(monkeypatch, *args, inputs=(), password=None):
-    monkeypatch.setattr(sys, "argv", ["bootstrap_admin.py", *args])
     it = iter(inputs)
     monkeypatch.setattr("builtins.input", lambda prompt="": next(it))
     monkeypatch.setattr(bootstrap_admin.getpass, "getpass", lambda prompt="": password)
     with pytest.raises(SystemExit) as e:
-        bootstrap_admin.main()
+        bootstrap_admin.main(list(args), container=_CONTAINER)
         raise SystemExit(0)
     return e.value.code
 
 
 def users(db):
-    with db.get_conn() as conn:
+    with db.connection() as conn:
         return conn.execute("SELECT * FROM users ORDER BY id").fetchall()
 
 
@@ -68,9 +73,19 @@ def test_surrounding_spaces_in_prompted_fields_are_trimmed(storage, monkeypatch)
     assert users(storage)[0]["username"] == "boss" and users(storage)[0]["name"] == "The Boss"
 
 
-def test_it_creates_the_tables_when_the_app_has_never_run(monkeypatch):
-    import db
-    with db.get_conn() as conn:
+def test_it_creates_the_tables_when_the_app_has_never_run(storage, monkeypatch):
+    with storage.connection() as conn:
         conn.execute("DROP TABLE IF EXISTS user_department_access, user_company_access, users CASCADE")
     run(monkeypatch, "--username", "boss", "--name", "B", "--password", PASSWORD)
-    assert users(db)[0]["username"] == "boss"
+    assert users(storage)[0]["username"] == "boss"
+
+
+def test_it_leaves_a_container_it_was_given_open(storage, monkeypatch, container):
+    run(monkeypatch, "--username", "boss", "--name", "B", "--password", PASSWORD)
+    assert container.database._pool is not None          # the caller still owns it
+
+
+def test_it_can_be_run_as_a_module():
+    import subprocess, sys
+    out = subprocess.run([sys.executable, "-m", "app.cli.bootstrap_admin", "--help"], capture_output=True, text=True)
+    assert out.returncode == 0 and "--username" in out.stdout
