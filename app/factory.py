@@ -32,7 +32,8 @@ def create_app(container: Container | None = None) -> FastAPI:
         yield
         container.close()
 
-    app = FastAPI(title="Attendance Intelligence API", lifespan=lifespan)
+    docs = {} if settings.enable_docs else {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    app = FastAPI(title="Attendance Intelligence API", lifespan=lifespan, **docs)
     app.state.container = container
     register_exception_handlers(app)
 

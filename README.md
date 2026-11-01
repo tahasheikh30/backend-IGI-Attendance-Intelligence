@@ -36,8 +36,8 @@ DATABASE_URL=postgresql://... uvicorn main:app
 DATABASE_URL=postgresql://... python -m app.cli.bootstrap_admin   # first admin
 ```
 
-Settings come from environment variables (see `app/config.py`): `DATABASE_URL`, `JWT_SECRET`,
-`TOKEN_EXPIRE_HOURS`, `CORS_ORIGINS` (comma separated frontend URLs; unset blocks all cross-origin access), `TRUSTED_PROXIES` (reverse proxies in front of the app, default 1), `DB_POOL_MIN`, `DB_POOL_MAX` and `DB_ACQUIRE_TIMEOUT`.
+Settings come from environment variables (see `app/config.py`): `DATABASE_URL`, `JWT_SECRET` (at least 32 characters),
+`TOKEN_EXPIRE_HOURS`, `CORS_ORIGINS` (comma separated frontend URLs; unset blocks all cross-origin access), `TRUSTED_PROXIES` (reverse proxies in front of the app, default 1), `ENABLE_DOCS` (set true to publish /docs, off by default), `DB_POOL_MIN`, `DB_POOL_MAX` and `DB_ACQUIRE_TIMEOUT`.
 
 ## Tests
 
