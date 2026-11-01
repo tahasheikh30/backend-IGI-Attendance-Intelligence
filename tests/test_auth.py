@@ -124,11 +124,11 @@ class TestLogin:
 
     def test_the_token_carries_identity_only_never_role_or_scope(self, people):
         claims = jwt.decode(self.attempt("mgr-fin", PASSWORD), JWT_SECRET, algorithms=["HS256"])
-        assert set(claims) == {"sub", "uid", "exp"}
+        assert set(claims) == {"sub", "uid", "pwd", "exp"}      # pwd is a fingerprint, not the hash
 
     def test_the_token_expires_after_the_configured_number_of_hours(self, people, container):
         tokens = TokenService(JWT_SECRET, expire_hours=2.0)
-        claims = jwt.decode(tokens.issue(1, "u"), JWT_SECRET, algorithms=["HS256"])
+        claims = jwt.decode(tokens.issue(1, "u", "hash"), JWT_SECRET, algorithms=["HS256"])
         left = claims["exp"] - datetime.datetime.now(datetime.timezone.utc).timestamp()
         assert 2 * 3600 - 10 < left <= 2 * 3600
 
@@ -359,7 +359,7 @@ class TestTokens:
         assert claims["uid"] == 5 and claims["sub"] == "x"
 
     def test_a_token_it_issued_reads_back(self):
-        claims = self.decode(f"Bearer {self.tokens.issue(7, 'someone')}")
+        claims = self.decode(f"Bearer {self.tokens.issue(7, 'someone', 'hash')}")
         assert (claims["uid"], claims["sub"]) == (7, "someone")
 
     @pytest.mark.parametrize("header", [None, "", "Basic abc", "bearer abc", "Bearerabc", "Token abc", "abc"])
@@ -413,7 +413,7 @@ class TestTokens:
         with pytest.raises(RuntimeError, match="JWT_SECRET is not set"):
             TokenService(None, 12).read(f"Bearer {make_token(1)}")
         with pytest.raises(RuntimeError, match="JWT_SECRET is not set"):
-            TokenService("", 12).issue(1, "u")
+            TokenService("", 12).issue(1, "u", "hash")
 
 
 class TestAuthenticate:

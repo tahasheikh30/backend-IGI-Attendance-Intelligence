@@ -21,7 +21,7 @@ class TestLogin:
 
     def test_the_token_carries_only_identity_never_role_or_scope(self, client, people):
         claims = jwt.decode(login(client).json()["access_token"], JWT_SECRET, algorithms=["HS256"])
-        assert set(claims) == {"sub", "uid", "exp"}
+        assert set(claims) == {"sub", "uid", "pwd", "exp"}
         assert claims["sub"] == "hr-admin" and claims["uid"] == people["admin"]["id"]
 
     def test_the_token_lasts_the_configured_number_of_hours(self, client, people):

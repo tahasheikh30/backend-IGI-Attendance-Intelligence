@@ -6,6 +6,8 @@ There is no hardcoded fallback account: every login is checked against the ``use
 """
 
 import datetime
+import hashlib
+import hmac
 import logging
 import math
 import threading
@@ -35,6 +37,17 @@ class PasswordHasher:
     def hash(self, password: str) -> str:
         return bcrypt.hashpw(password.encode(), bcrypt.gensalt(rounds=self._rounds)).decode()
 
+    def burn(self, password: str) -> None:
+        """Spend the same time as a real check, for logins that name no usable account, so the
+        response time does not reveal which usernames exist."""
+        self.verify(password, self._decoy_hash)
+
+    @property
+    def _decoy_hash(self) -> str:
+        if self.__dict__.get("_decoy") is None:
+            self._decoy = self.hash("decoy-password-never-matches")
+        return self._decoy
+
     def verify(self, password: str, hashed: str) -> bool:
         raw = password.encode()
         # A password beyond bcrypt's limit can never have been stored, so it can never match.
@@ -45,6 +58,7 @@ class TokenService:
     """Signs and reads session tokens. A token carries identity only (never role or scope)."""
 
     ALGORITHM = "HS256"
+    MIN_SECRET_LENGTH = 32  # an HS256 key shorter than this can be guessed offline from one token
 
     def __init__(self, secret: str | None, expire_hours: float) -> None:
         self._secret = secret
@@ -57,11 +71,19 @@ class TokenService:
                 '`python3 -c "import secrets; print(secrets.token_hex(32))"` '
                 "and set it as an environment variable -- see the README's Deployment section."
             )
+        if len(self._secret) < self.MIN_SECRET_LENGTH:
+            raise RuntimeError(f"JWT_SECRET is too short: use at least {self.MIN_SECRET_LENGTH} characters.")
         return self._secret
 
-    def issue(self, user_id: int, username: str) -> str:
+    @staticmethod
+    def fingerprint(password_hash: str) -> str:
+        """A short value that changes whenever the password does. Stored in the token, it makes a
+        password change or reset sign out every session issued before it."""
+        return hashlib.sha256(password_hash.encode()).hexdigest()[:16]
+
+    def issue(self, user_id: int, username: str, password_hash: str) -> str:
         expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=self._expire_hours)
-        payload = {"sub": username, "uid": user_id, "exp": expires}
+        payload = {"sub": username, "uid": user_id, "pwd": self.fingerprint(password_hash), "exp": expires}
         return jwt.encode(payload, self._signing_key(), algorithm=self.ALGORITHM)
 
     def read(self, authorization: str | None) -> dict:
@@ -70,7 +92,9 @@ class TokenService:
             raise AuthenticationError("Not authenticated.")
         token = authorization.removeprefix("Bearer ").strip()
         try:
-            return jwt.decode(token, self._signing_key(), algorithms=[self.ALGORITHM])
+            return jwt.decode(
+                token, self._signing_key(), algorithms=[self.ALGORITHM], options={"require": ["exp", "sub", "uid", "pwd"]}
+            )
         except jwt.ExpiredSignatureError:
             raise AuthenticationError("Session expired, please log in again.") from None
         except jwt.InvalidTokenError:
@@ -143,23 +167,35 @@ class AuthService:
         hasher: PasswordHasher,
         tokens: TokenService,
         throttle: LoginThrottle,
+        account_throttle: LoginThrottle | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._hasher = hasher
         self._tokens = tokens
-        self._throttle = throttle
+        self._throttle = throttle  # per client address
+        # Per account, across all addresses: stops a botnet from guessing one user's password from
+        # many IPs. Its limit is higher than the per-address one so that typing a wrong password a
+        # few times cannot lock a colleague out for long.
+        self._account_throttle = account_throttle or LoginThrottle(max_failures=10, lockout_seconds=15 * 60)
 
     def login(self, client_id: str, username: str, password: str) -> str:
         """Check credentials and return a signed token. Unknown user, wrong password and an
         inactive account all give the same answer, so a caller cannot tell which it was."""
+        account_id = (username or "").strip().lower()
         self._throttle.check(client_id)
+        self._account_throttle.check(account_id)
 
         with self._uow_factory() as uow:
             user = uow.users.get_by_username(username)
 
-        valid = bool(user) and user["active"] and self._hasher.verify(password, user["password_hash"])
+        if user and user["active"]:
+            valid = self._hasher.verify(password, user["password_hash"])
+        else:
+            self._hasher.burn(password)
+            valid = False
         if not valid:
             self._throttle.record_failure(client_id)
+            self._account_throttle.record_failure(account_id)
             logger.warning("Failed login attempt for username=%r from client %s", username, client_id)
             # Re-check at once: the failure that uses up the last allowed attempt gets the
             # lockout response itself, not a plain 401 followed by a lockout on the next request.
@@ -167,8 +203,9 @@ class AuthService:
             raise AuthenticationError("Incorrect username or password.")
 
         self._throttle.record_success(client_id)
+        self._account_throttle.record_success(account_id)
         logger.info("Successful login for username=%r (role=%s) from client %s", username, user["role"], client_id)
-        return self._tokens.issue(user["id"], username)
+        return self._tokens.issue(user["id"], user["username"], user["password_hash"])
 
     def authenticate(self, authorization: str | None) -> CurrentUser:
         """The account behind an ``Authorization`` header, with its grants read fresh from the
@@ -178,6 +215,8 @@ class AuthService:
             user = uow.users.get(claims.get("uid"))
             if not user or not user["active"]:
                 raise AuthenticationError("This account is no longer active. Contact an admin.")
+            if not hmac.compare_digest(str(claims["pwd"]), self._tokens.fingerprint(user["password_hash"])):
+                raise AuthenticationError("Your password changed, please log in again.")
             role = Role(user["role"])
             departments = uow.users.department_grants(user["id"]) if role is Role.MANAGER else []
             companies = uow.users.company_grants(user["id"]) if role is Role.HOD else []

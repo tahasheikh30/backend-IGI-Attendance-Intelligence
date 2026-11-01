@@ -32,6 +32,7 @@ class Settings:
     # Railway: one). The client address is read that many entries from the RIGHT, the part a client
     # cannot forge. 0 ignores the header and uses the socket peer (right when exposed directly).
     trusted_proxies: int = 1
+    enable_docs: bool = False  # the interactive API docs (/docs, /redoc, /openapi.json) map every endpoint for an attacker
 
     # Database pool. psycopg2 keeps at most `db_pool_min` idle connections open
     # and never opens more than `db_pool_max`; callers beyond that wait up to
@@ -61,6 +62,7 @@ class Settings:
             token_expire_hours=float(env.get("TOKEN_EXPIRE_HOURS", "12")),
             cors_origins=_parse_origins(env.get("CORS_ORIGINS", "")),
             trusted_proxies=int(env.get("TRUSTED_PROXIES", "1")),
+            enable_docs=env.get("ENABLE_DOCS", "").strip().lower() in ("1", "true", "yes"),
             db_pool_min=int(env.get("DB_POOL_MIN", "1")),
             db_pool_max=int(env.get("DB_POOL_MAX", "10")),
             db_acquire_timeout=float(env.get("DB_ACQUIRE_TIMEOUT", "30")),

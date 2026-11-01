@@ -1,11 +1,17 @@
 import os
 import tempfile
+import zipfile
 
 from app.exceptions import BadRequestError, NotFoundError
 from app.repositories.unit_of_work import UnitOfWorkFactory
 from app.services.ingest import IngestService
 
 ALLOWED_EXTENSIONS = (".xlsx", ".xlsm")
+
+# An .xlsx is a zip of XML. A tiny file can expand to gigabytes ("zip bomb"), so the size once
+# unpacked is capped, not just the size on the wire.
+MAX_UNPACKED_BYTES = 250 * 1024 * 1024
+MAX_ARCHIVE_ENTRIES = 2000
 
 
 class UploadService:
@@ -28,6 +34,17 @@ class UploadService:
         if size > self._max_bytes:
             raise BadRequestError(f"File is too large (max {self._max_bytes // (1024 * 1024)}MB).")
 
+    @staticmethod
+    def validate_archive(path: str) -> None:
+        """Refuse a spreadsheet whose unpacked contents would be absurdly large."""
+        try:
+            with zipfile.ZipFile(path) as archive:
+                entries = archive.infolist()
+        except (zipfile.BadZipFile, OSError):
+            raise BadRequestError("That file isn't a valid .xlsx spreadsheet.") from None
+        if len(entries) > MAX_ARCHIVE_ENTRIES or sum(e.file_size for e in entries) > MAX_UNPACKED_BYTES:
+            raise BadRequestError("That spreadsheet is too large once unpacked.")
+
     def import_export(self, contents: bytes, filename: str) -> dict:
         """Save the bytes to a temp file (openpyxl reads from disk), import it, always clean up."""
         self.validate_size(len(contents))
@@ -35,6 +52,7 @@ class UploadService:
             tmp.write(contents)
             path = tmp.name
         try:
+            self.validate_archive(path)
             return self._ingest.ingest_file(path, filename)
         finally:
             os.unlink(path)

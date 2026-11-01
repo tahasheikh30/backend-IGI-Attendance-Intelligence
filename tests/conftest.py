@@ -52,7 +52,9 @@ _FAST_HASH = bcrypt.hashpw(PASSWORD.encode(), bcrypt.gensalt(rounds=4)).decode()
 def make_token(uid, username="someone", *, secret=JWT_SECRET, alg="HS256", hours=1, headers=None, **claims) -> str:
     """A session token the way auth.login signs one."""
     exp = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=hours)
-    payload = {"sub": username, "uid": uid, "exp": exp, **claims}
+    from app.services.auth import TokenService
+    # `pwd` ties a token to the password it was issued under; every seeded account has _FAST_HASH.
+    payload = {"sub": username, "uid": uid, "pwd": TokenService.fingerprint(_FAST_HASH), "exp": exp, **claims}
     payload = {k: v for k, v in payload.items() if v is not None}
     return jwt.encode(payload, secret, algorithm=alg, headers=headers)
 
