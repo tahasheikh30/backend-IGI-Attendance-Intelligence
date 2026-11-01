@@ -9,6 +9,7 @@ hasher or a different database and get a fully working, isolated app.
 
 from app.config import Settings
 from app.core.clock import Clock, SystemClock
+from app.core.cache import ResultCache
 from app.core.database import Database
 from app.domain.pay_period import PayPeriodCalendar
 from app.domain.scoring import AnomalyScorer
@@ -18,6 +19,7 @@ from app.repositories.unit_of_work import UnitOfWork, UnitOfWorkFactory
 from app.reports.service import ReportService
 from app.services.analytics import AnalyticsService
 from app.services.auth import AuthService, LoginThrottle, PasswordHasher, TokenService
+from app.services.data_version import DataVersion
 from app.services.directory import DirectoryService
 from app.services.ingest import AttendanceExportParser, IngestService
 from app.services.periods import PeriodService
@@ -50,7 +52,10 @@ class Container:
         self.tokens = TokenService(settings.jwt_secret, settings.token_expire_hours)
         self.login_throttle = LoginThrottle(settings.max_failed_logins, settings.lockout_seconds)
         self.account_throttle = LoginThrottle(settings.max_failed_logins * 2, settings.lockout_seconds)
-        self.rate_limiter = SlidingWindowLimiter(settings.rate_limit_requests, settings.rate_limit_window_seconds)
+        self.rate_limiter = SlidingWindowLimiter(settings.rate_limit_ip_requests, settings.rate_limit_window_seconds)
+        self.session_limiter = SlidingWindowLimiter(settings.rate_limit_requests, settings.rate_limit_window_seconds)
+        self.cache = ResultCache(settings.cache_max_entries, settings.cache_ttl_seconds)
+        self.data_version = DataVersion(self.uow_factory, settings.data_version_refresh_seconds)
 
         # Domain objects.
         windows = WindowResolver(self.clock, settings.retention_days)
@@ -61,11 +66,11 @@ class Container:
         self.auth = AuthService(self.uow_factory, self.hasher, self.tokens, self.login_throttle, self.account_throttle)
         self.users = UserService(self.uow_factory, self.hasher, self.clock)
         self.directory = DirectoryService(self.uow_factory)
-        self.analytics = AnalyticsService(self.uow_factory, windows, scorer)
+        self.analytics = AnalyticsService(self.uow_factory, windows, scorer, self.cache, self.data_version)
         self.periods = PeriodService(calendar)
         self.reports = ReportService(self.clock)
         ingest = IngestService(self.uow_factory, AttendanceExportParser(), self.clock)
-        self.uploads = UploadService(self.uow_factory, ingest, settings.max_upload_bytes)
+        self.uploads = UploadService(self.uow_factory, ingest, settings.max_upload_bytes, self.data_version)
 
     def close(self) -> None:
         self.database.close()

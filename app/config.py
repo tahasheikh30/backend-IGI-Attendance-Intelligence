@@ -44,8 +44,15 @@ class Settings:
     max_upload_bytes: int = 25 * MEGABYTE  # generous for an attendance export, guards against abuse
     retention_days: int = 365  # how far back a rolling "last N days" window may reach
 
-    rate_limit_requests: int = 120  # per client IP ...
-    rate_limit_window_seconds: int = 60  # ... per rolling window
+    # Two limits, both per rolling window. Per signed-in session: generous for a person using the
+    # dashboard (about 5 requests per page) yet a ceiling for a script. Per client IP: a much higher
+    # backstop, because a whole office can sit behind one address and must not throttle each other.
+    rate_limit_requests: int = 300  # per session (the Authorization header) ...
+    rate_limit_ip_requests: int = 2000  # ... and per client IP
+    rate_limit_window_seconds: int = 60
+    cache_max_entries: int = 512
+    cache_ttl_seconds: float = 600.0
+    data_version_refresh_seconds: float = 2.0
     max_failed_logins: int = 5
     lockout_seconds: int = 15 * 60
 
@@ -62,6 +69,8 @@ class Settings:
             token_expire_hours=float(env.get("TOKEN_EXPIRE_HOURS", "12")),
             cors_origins=_parse_origins(env.get("CORS_ORIGINS", "")),
             trusted_proxies=int(env.get("TRUSTED_PROXIES", "1")),
+            rate_limit_requests=int(env.get("RATE_LIMIT_PER_SESSION", "300")),
+            rate_limit_ip_requests=int(env.get("RATE_LIMIT_PER_IP", "2000")),
             enable_docs=env.get("ENABLE_DOCS", "").strip().lower() in ("1", "true", "yes"),
             db_pool_min=int(env.get("DB_POOL_MIN", "1")),
             db_pool_max=int(env.get("DB_POOL_MAX", "10")),

@@ -4,6 +4,7 @@ import zipfile
 
 from app.exceptions import BadRequestError, NotFoundError
 from app.repositories.unit_of_work import UnitOfWorkFactory
+from app.services.data_version import DataVersion
 from app.services.ingest import IngestService
 
 ALLOWED_EXTENSIONS = (".xlsx", ".xlsm")
@@ -17,7 +18,10 @@ MAX_ARCHIVE_ENTRIES = 2000
 class UploadService:
     """Accepting spreadsheet uploads and managing their history."""
 
-    def __init__(self, uow_factory: UnitOfWorkFactory, ingest: IngestService, max_bytes: int) -> None:
+    def __init__(
+        self, uow_factory: UnitOfWorkFactory, ingest: IngestService, max_bytes: int, data_version: DataVersion | None = None
+    ) -> None:
+        self._data_version = data_version
         self._uow_factory = uow_factory
         self._ingest = ingest
         self._max_bytes = max_bytes
@@ -53,9 +57,16 @@ class UploadService:
             path = tmp.name
         try:
             self.validate_archive(path)
-            return self._ingest.ingest_file(path, filename)
+            result = self._ingest.ingest_file(path, filename)
         finally:
             os.unlink(path)
+        self._data_changed()
+        return result
+
+    def _data_changed(self) -> None:
+        """Make cached dashboard answers stale right away in this process."""
+        if self._data_version is not None:
+            self._data_version.bump()
 
     def history(self) -> list[dict]:
         with self._uow_factory() as uow:
@@ -72,4 +83,5 @@ class UploadService:
             attendance_deleted = uow.attendance.delete_by_batch(batch_id)
             if uow.uploads.delete(batch_id) == 0:
                 raise NotFoundError("Upload record not found")
+        self._data_changed()
         return {"deleted": batch_id, "attendance_rows_deleted": attendance_deleted}

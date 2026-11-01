@@ -92,9 +92,13 @@ class TestSecurityHeaders:
 
 
 class TestRateLimit:
-    def test_the_limits_are_120_requests_per_minute(self):
+    def test_the_defaults_are_300_per_session_and_2000_per_address_each_minute(self):
         settings = Settings()
-        assert settings.rate_limit_requests == 120 and settings.rate_limit_window_seconds == 60
+        assert (settings.rate_limit_requests, settings.rate_limit_ip_requests, settings.rate_limit_window_seconds) == (300, 2000, 60)
+
+    def test_the_limits_can_be_set_from_the_environment(self):
+        s = Settings.from_env({"RATE_LIMIT_PER_SESSION": "50", "RATE_LIMIT_PER_IP": "400"})
+        assert (s.rate_limit_requests, s.rate_limit_ip_requests) == (50, 400)
 
     def test_the_first_120_requests_pass_and_the_121st_is_refused(self, clock):
         c = limited(clock)
@@ -204,13 +208,15 @@ class TestRateLimit:
                 c.get("/ok")
         assert "Rate limit exceeded for testclient on /ok" in caplog.text
 
-    def test_the_real_app_is_limited_too_but_still_answers_its_health_check(self, client):
+    def test_the_real_app_is_limited_too_but_still_answers_its_health_check(self, client, container):
+        container.rate_limiter.limit = 120
         for _ in range(120):
             client.get("/api/me")
         assert client.get("/api/me").status_code == 429
         assert client.get("/api/health").status_code == 200
 
-    def test_a_refusal_from_the_real_app_can_still_be_read_by_the_browser(self, client):
+    def test_a_refusal_from_the_real_app_can_still_be_read_by_the_browser(self, client, container):
+        container.rate_limiter.limit = 120
         for _ in range(121):
             client.get("/api/me", headers={"Origin": "http://localhost:5173"})
         r = client.get("/api/me", headers={"Origin": "http://localhost:5173"})
@@ -273,3 +279,66 @@ class TestSlidingWindowLimiter:
         for i in range(10):
             lim.hit(f"ip-{i}")
         assert len(lim._hits) == 10
+
+
+class TestPerSessionLimit:
+    """People in one office share an address, so each signed-in session has its own budget."""
+
+    def app(self, clock, per_session=3, per_ip=50):
+        ip = SlidingWindowLimiter(per_ip, 60, now=lambda: clock[0])
+        session = SlidingWindowLimiter(per_session, 60, now=lambda: clock[0])
+        app = FastAPI()
+
+        @app.get("/ok")
+        def ok():
+            return {"ok": True}
+
+        @app.get("/api/health")
+        def health():
+            return {"status": "ok"}
+
+        app.add_middleware(RateLimitMiddleware, limiter=ip, session_limiter=session)
+        return TestClient(app, raise_server_exceptions=False)
+
+    def test_one_session_is_stopped_at_its_own_limit(self, clock):
+        c = self.app(clock)
+        codes = [c.get("/ok", headers={"authorization": "Bearer one"}).status_code for _ in range(5)]
+        assert codes == [200, 200, 200, 429, 429]
+
+    def test_another_session_behind_the_same_address_is_not_affected(self, clock):
+        c = self.app(clock)
+        for _ in range(5):
+            c.get("/ok", headers={"authorization": "Bearer one"})
+        assert c.get("/ok", headers={"authorization": "Bearer two"}).status_code == 200
+
+    def test_many_sessions_from_one_address_each_keep_their_budget(self, clock):
+        c = self.app(clock, per_session=3, per_ip=100)
+        for user in range(30):
+            for _ in range(3):
+                assert c.get("/ok", headers={"authorization": f"Bearer user{user}"}).status_code == 200
+
+    def test_inventing_tokens_to_dodge_the_session_limit_is_stopped_by_the_address_limit(self, clock):
+        c = self.app(clock, per_session=3, per_ip=20)
+        codes = [c.get("/ok", headers={"authorization": f"Bearer fake{i}"}).status_code for i in range(30)]
+        assert codes.count(200) == 20 and codes[-1] == 429
+
+    def test_requests_without_a_session_only_count_against_the_address(self, clock):
+        c = self.app(clock, per_session=1, per_ip=5)
+        assert [c.get("/ok").status_code for _ in range(6)] == [200] * 5 + [429]
+
+    def test_the_session_budget_comes_back_after_the_window(self, clock):
+        c = self.app(clock)
+        for _ in range(4):
+            c.get("/ok", headers={"authorization": "Bearer one"})
+        clock[0] += 61
+        assert c.get("/ok", headers={"authorization": "Bearer one"}).status_code == 200
+
+    def test_the_health_check_is_still_free(self, clock):
+        c = self.app(clock, per_session=1, per_ip=1)
+        assert all(c.get("/api/health", headers={"authorization": "Bearer one"}).status_code == 200 for _ in range(20))
+
+    def test_the_token_itself_is_never_stored(self, clock):
+        c = self.app(clock)
+        c.get("/ok", headers={"authorization": "Bearer super-secret-token"})
+        limiter = c.app.user_middleware[0].kwargs["session_limiter"]
+        assert all("super-secret-token" not in key for key in limiter._hits)

@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import threading
 import time
@@ -58,9 +59,16 @@ class SlidingWindowLimiter:
 class RateLimitMiddleware(BaseHTTPMiddleware):
     """Applies one limiter to every route, except the platform's own health polling."""
 
-    def __init__(self, app, limiter: SlidingWindowLimiter, trusted_proxies: int = 1) -> None:
+    def __init__(
+        self,
+        app,
+        limiter: SlidingWindowLimiter,
+        trusted_proxies: int = 1,
+        session_limiter: SlidingWindowLimiter | None = None,
+    ) -> None:
         super().__init__(app)
-        self._limiter = limiter
+        self._limiter = limiter  # per client IP
+        self._session_limiter = session_limiter  # per Authorization header, when there is one
         self._trusted_proxies = trusted_proxies
 
     async def dispatch(self, request, call_next):
@@ -68,7 +76,14 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         ip = client_ip(request, self._trusted_proxies)
-        if not self._limiter.hit(ip):
+        refused = not self._limiter.hit(ip)
+        authorization = request.headers.get("authorization")
+        if authorization and self._session_limiter is not None:
+            # Hashed so a token never sits in memory or logs. A client inventing tokens to dodge this
+            # budget is still held by the per-IP limit above.
+            session = hashlib.sha256(authorization.encode()).hexdigest()[:16]
+            refused = (not self._session_limiter.hit(session)) or refused
+        if refused:
             logger.warning("Rate limit exceeded for %s on %s", ip, request.url.path)
             return JSONResponse(
                 {"detail": "Too many requests. Please slow down and try again shortly."},

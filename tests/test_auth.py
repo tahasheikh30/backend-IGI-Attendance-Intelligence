@@ -124,7 +124,7 @@ class TestLogin:
 
     def test_the_token_carries_identity_only_never_role_or_scope(self, people):
         claims = jwt.decode(self.attempt("mgr-fin", PASSWORD), JWT_SECRET, algorithms=["HS256"])
-        assert set(claims) == {"sub", "uid", "pwd", "exp"}      # pwd is a fingerprint, not the hash
+        assert set(claims) == {"sub", "uid", "pwd", "jti", "exp"}      # pwd is a fingerprint, not the hash
 
     def test_the_token_expires_after_the_configured_number_of_hours(self, people, container):
         tokens = TokenService(JWT_SECRET, expire_hours=2.0)

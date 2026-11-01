@@ -9,6 +9,7 @@ import datetime
 import hashlib
 import hmac
 import logging
+import secrets
 import math
 import threading
 import time
@@ -83,7 +84,15 @@ class TokenService:
 
     def issue(self, user_id: int, username: str, password_hash: str) -> str:
         expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=self._expire_hours)
-        payload = {"sub": username, "uid": user_id, "pwd": self.fingerprint(password_hash), "exp": expires}
+        # jti makes every login's token unique, so two sign-ins in the same second are separate sessions
+        # (the per-session rate limit counts each on its own).
+        payload = {
+            "sub": username,
+            "uid": user_id,
+            "pwd": self.fingerprint(password_hash),
+            "jti": secrets.token_hex(8),
+            "exp": expires,
+        }
         return jwt.encode(payload, self._signing_key(), algorithm=self.ALGORITHM)
 
     def read(self, authorization: str | None) -> dict:

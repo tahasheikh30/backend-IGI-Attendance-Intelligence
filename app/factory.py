@@ -53,7 +53,12 @@ def create_app(container: Container | None = None) -> FastAPI:
     # always answers preflight OPTIONS requests and attaches Access-Control-* headers.
     app.add_middleware(CatchAllErrorMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
-    app.add_middleware(RateLimitMiddleware, limiter=container.rate_limiter, trusted_proxies=settings.trusted_proxies)
+    app.add_middleware(
+        RateLimitMiddleware,
+        limiter=container.rate_limiter,
+        session_limiter=container.session_limiter,
+        trusted_proxies=settings.trusted_proxies,
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(settings.cors_origins),
