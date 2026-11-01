@@ -16,7 +16,7 @@ MEGABYTE = 1024 * 1024
 
 
 def _parse_origins(raw: str) -> tuple[str, ...]:
-    """'*' (or nothing) allows every origin; otherwise a comma separated allow-list."""
+    """'*' allows every origin; otherwise a comma separated allow-list. Nothing at all allows none."""
     if raw.strip() == "*":
         return ("*",)
     return tuple(o.strip() for o in raw.split(",") if o.strip())
@@ -27,7 +27,11 @@ class Settings:
     database_url: str | None = None
     jwt_secret: str | None = None
     token_expire_hours: float = 12.0
-    cors_origins: tuple[str, ...] = ("*",)
+    cors_origins: tuple[str, ...] = ()  # no cross-origin browser access unless CORS_ORIGINS names the frontend
+    # How many reverse proxies sit in front of the app and append to X-Forwarded-For (Render and
+    # Railway: one). The client address is read that many entries from the RIGHT, the part a client
+    # cannot forge. 0 ignores the header and uses the socket peer (right when exposed directly).
+    trusted_proxies: int = 1
 
     # Database pool. psycopg2 keeps at most `db_pool_min` idle connections open
     # and never opens more than `db_pool_max`; callers beyond that wait up to
@@ -55,7 +59,8 @@ class Settings:
             database_url=env.get("DATABASE_URL"),
             jwt_secret=env.get("JWT_SECRET"),
             token_expire_hours=float(env.get("TOKEN_EXPIRE_HOURS", "12")),
-            cors_origins=_parse_origins(env.get("CORS_ORIGINS", "*")),
+            cors_origins=_parse_origins(env.get("CORS_ORIGINS", "")),
+            trusted_proxies=int(env.get("TRUSTED_PROXIES", "1")),
             db_pool_min=int(env.get("DB_POOL_MIN", "1")),
             db_pool_max=int(env.get("DB_POOL_MAX", "10")),
             db_acquire_timeout=float(env.get("DB_ACQUIRE_TIMEOUT", "30")),

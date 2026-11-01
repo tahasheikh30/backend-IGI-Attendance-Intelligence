@@ -6,16 +6,18 @@ class _HasClientAndHeaders(Protocol):
     client: ...
 
 
-def client_ip(request: _HasClientAndHeaders) -> str:
+def client_ip(request: _HasClientAndHeaders, trusted_proxies: int = 1) -> str:
     """
-    The address a request came from: the first ``X-Forwarded-For`` entry when behind a
-    proxy, otherwise the socket peer. Used to key the login lockout and the rate limiter.
+    The address a request came from, used to key the login lockout and the rate limiter.
 
-    Note: the first entry is whatever the client sent unless every proxy in front of the app
-    overwrites it. Anyone who can reach the app directly can therefore choose their own key,
-    so the limits are a speed bump behind a trusted proxy, not a hard guarantee.
+    Each trusted reverse proxy appends the address it received the connection from to
+    ``X-Forwarded-For``. A client can put anything at the START of that header, so the entries to
+    believe are the last ``trusted_proxies`` ones: the client is ``trusted_proxies`` entries from the
+    right. With no trusted proxy, or a header shorter than that, the socket peer is used instead.
     """
     forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
+    if forwarded and trusted_proxies > 0:
+        entries = [part.strip() for part in forwarded.split(",") if part.strip()]
+        if len(entries) >= trusted_proxies:
+            return entries[-trusted_proxies]
     return request.client.host if request.client else "unknown"

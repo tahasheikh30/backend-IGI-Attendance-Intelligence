@@ -167,11 +167,17 @@ class TestRateLimit:
         assert c.get("/ok", headers={"x-forwarded-for": "203.0.113.1"}).status_code == 429
         assert c.get("/ok", headers={"x-forwarded-for": "203.0.113.2"}).status_code == 200
 
-    def test_the_first_forwarded_address_is_the_client_and_it_is_trimmed(self, clock):
+    def test_the_address_the_proxy_appended_is_the_client_and_it_is_trimmed(self, clock):
         c = limited(clock)
         for i in range(121):
-            c.get("/ok", headers={"x-forwarded-for": f"  203.0.113.1 , 10.0.0.{i}"})
+            c.get("/ok", headers={"x-forwarded-for": f"  6.6.6.{i} , 203.0.113.1 "})
         assert c.get("/ok", headers={"x-forwarded-for": "203.0.113.1"}).status_code == 429
+
+    def test_inventing_a_new_forwarded_address_each_time_does_not_dodge_the_limit(self, clock):
+        c = limited(clock)
+        for i in range(121):
+            c.get("/ok", headers={"x-forwarded-for": f"6.6.6.{i % 250}, 203.0.113.1"})
+        assert c.get("/ok", headers={"x-forwarded-for": "7.7.7.7, 203.0.113.1"}).status_code == 429
 
     def test_without_a_forwarded_header_the_connection_address_is_used(self, clock):
         c = limited(clock)

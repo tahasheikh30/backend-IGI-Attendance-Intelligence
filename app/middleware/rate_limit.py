@@ -58,15 +58,16 @@ class SlidingWindowLimiter:
 class RateLimitMiddleware(BaseHTTPMiddleware):
     """Applies one limiter to every route, except the platform's own health polling."""
 
-    def __init__(self, app, limiter: SlidingWindowLimiter) -> None:
+    def __init__(self, app, limiter: SlidingWindowLimiter, trusted_proxies: int = 1) -> None:
         super().__init__(app)
         self._limiter = limiter
+        self._trusted_proxies = trusted_proxies
 
     async def dispatch(self, request, call_next):
         if request.url.path == HEALTH_PATH:
             return await call_next(request)
 
-        ip = client_ip(request)
+        ip = client_ip(request, self._trusted_proxies)
         if not self._limiter.hit(ip):
             logger.warning("Rate limit exceeded for %s on %s", ip, request.url.path)
             return JSONResponse(

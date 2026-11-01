@@ -38,8 +38,13 @@ def create_app(container: Container | None = None) -> FastAPI:
 
     if settings.cors_allows_any_origin:
         logger.warning(
-            "CORS_ORIGINS is not set -- allowing requests from any origin. Set CORS_ORIGINS to your "
-            "frontend's real domain(s) before this handles production traffic."
+            "CORS_ORIGINS is '*' -- allowing requests from any origin. Set it to your frontend's real "
+            "domain(s) before this handles production traffic."
+        )
+    elif not settings.cors_origins:
+        logger.warning(
+            "CORS_ORIGINS is not set -- browsers on other origins are blocked. Set it to your "
+            "frontend's domain(s), comma separated."
         )
 
     # add_middleware() stacks outward-in: the LAST one added is the OUTERMOST (first to see a request,
@@ -47,7 +52,7 @@ def create_app(container: Container | None = None) -> FastAPI:
     # always answers preflight OPTIONS requests and attaches Access-Control-* headers.
     app.add_middleware(CatchAllErrorMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
-    app.add_middleware(RateLimitMiddleware, limiter=container.rate_limiter)
+    app.add_middleware(RateLimitMiddleware, limiter=container.rate_limiter, trusted_proxies=settings.trusted_proxies)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(settings.cors_origins),
