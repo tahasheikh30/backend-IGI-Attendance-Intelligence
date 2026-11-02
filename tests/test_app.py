@@ -38,7 +38,7 @@ def dependency_calls(dependant):
 
 def load_app_copy(monkeypatch, cors):
     """A second application built with CORS_ORIGINS set as given (read from the environment, as in production)."""
-    env = {"DATABASE_URL": _TEST_DB, "JWT_SECRET": JWT_SECRET}
+    env = {"DATABASE_URL": _TEST_DB, "JWT_SECRET": JWT_SECRET, "AUDIT_ANCHOR_INTERVAL_MINUTES": "0"}
     if cors is not None:
         env["CORS_ORIGINS"] = cors
     settings = Settings.from_env(env)

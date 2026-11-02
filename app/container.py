@@ -19,6 +19,7 @@ from app.repositories.unit_of_work import UnitOfWork, UnitOfWorkFactory
 from app.reports.service import ReportService
 from app.services.analytics import AnalyticsService
 from app.services.audit import AuditService
+from app.services.audit_anchor import AuditAnchor
 from app.services.auth import AuthService, LoginThrottle, PasswordHasher, TokenService
 from app.services.data_version import DataVersion
 from app.services.directory import DirectoryService
@@ -65,6 +66,9 @@ class Container:
 
         # Application services.
         self.audit = AuditService(self.uow_factory, self.clock)
+        self.audit_anchor = AuditAnchor(
+            self.audit, self.clock, settings.audit_anchor_path, settings.audit_anchor_interval_minutes
+        )
         self.auth = AuthService(
             self.uow_factory, self.hasher, self.tokens, self.login_throttle, self.account_throttle, self.audit
         )
@@ -79,4 +83,5 @@ class Container:
         )
 
     def close(self) -> None:
+        self.audit_anchor.stop()
         self.database.close()

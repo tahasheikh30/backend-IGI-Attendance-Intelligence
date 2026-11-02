@@ -4,6 +4,7 @@
 #   docker build -t igi-attendance-api .
 #   docker run -d --name attendance --restart unless-stopped -p 127.0.0.1:8000:8000 \
 #     -e DATABASE_URL=postgresql://... -e JWT_SECRET=... -e CORS_ORIGINS=https://attendance.example.com \
+#     -v attendance-audit:/audit \
 #     --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges igi-attendance-api
 #
 # Put a reverse proxy (nginx, Caddy, IIS ARR) in front of port 8000 to terminate TLS.
@@ -20,7 +21,8 @@ FROM python:3.13-slim
 ENV PATH=/opt/venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    PORT=8000
+    PORT=8000 \
+    AUDIT_ANCHOR_PATH=/audit/heads.jsonl
 
 # A fixed, unprivileged account with no login shell and no home directory contents.
 RUN groupadd --system --gid 10001 app \
@@ -32,6 +34,11 @@ WORKDIR /srv/app
 COPY main.py ./
 COPY app ./app
 COPY assets ./assets
+
+# Where the audit log's head hash is saved on a schedule. Mount a volume here (the database host should not be
+# able to write to it); it is the copy that exposes a rewrite of the whole log.
+RUN mkdir /audit && chown 10001:10001 /audit
+VOLUME /audit
 
 USER 10001:10001
 EXPOSE 8000

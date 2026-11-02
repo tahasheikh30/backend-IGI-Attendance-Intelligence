@@ -30,6 +30,7 @@ def create_app(container: Container | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         container.database.init_schema()  # idempotent; also fails fast if the database is unreachable
+        container.audit_anchor.start()  # records the audit log's head now and then on a schedule
         yield
         container.close()
 
