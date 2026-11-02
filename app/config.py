@@ -53,6 +53,10 @@ class Settings:
     cache_max_entries: int = 512
     cache_ttl_seconds: float = 600.0
     data_version_refresh_seconds: float = 2.0
+    # Audit log anchoring: every this-many minutes (and at startup) the chain is verified and its newest
+    # hash is logged and, if `audit_anchor_path` is set, appended to that file. 0 turns it off.
+    audit_anchor_interval_minutes: float = 60.0
+    audit_anchor_path: str | None = None
     max_failed_logins: int = 5
     lockout_seconds: int = 15 * 60
 
@@ -72,6 +76,8 @@ class Settings:
             rate_limit_requests=int(env.get("RATE_LIMIT_PER_SESSION", "300")),
             rate_limit_ip_requests=int(env.get("RATE_LIMIT_PER_IP", "2000")),
             enable_docs=env.get("ENABLE_DOCS", "").strip().lower() in ("1", "true", "yes"),
+            audit_anchor_interval_minutes=float(env.get("AUDIT_ANCHOR_INTERVAL_MINUTES", "60")),
+            audit_anchor_path=(env.get("AUDIT_ANCHOR_PATH") or "").strip() or None,
             db_pool_min=int(env.get("DB_POOL_MIN", "1")),
             db_pool_max=int(env.get("DB_POOL_MAX", "10")),
             db_acquire_timeout=float(env.get("DB_ACQUIRE_TIMEOUT", "30")),

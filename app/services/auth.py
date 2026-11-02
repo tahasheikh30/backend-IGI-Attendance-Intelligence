@@ -23,6 +23,7 @@ from app.domain.access import CurrentUser, DepartmentGrant
 from app.domain.roles import Role
 from app.exceptions import AuthenticationError, TooManyRequestsError
 from app.repositories.unit_of_work import UnitOfWorkFactory
+from app.services.audit import AuditService
 
 logger = logging.getLogger("auth")
 
@@ -177,7 +178,9 @@ class AuthService:
         tokens: TokenService,
         throttle: LoginThrottle,
         account_throttle: LoginThrottle | None = None,
+        audit: AuditService | None = None,
     ) -> None:
+        self._audit = audit
         self._uow_factory = uow_factory
         self._hasher = hasher
         self._tokens = tokens
@@ -206,15 +209,35 @@ class AuthService:
             self._throttle.record_failure(client_id)
             self._account_throttle.record_failure(account_id)
             logger.warning("Failed login attempt for username=%r from client %s", username, client_id)
+            self._record(
+                "login.failed", user, {"username": (username or "")[:64]}
+            )
             # Re-check at once: the failure that uses up the last allowed attempt gets the
             # lockout response itself, not a plain 401 followed by a lockout on the next request.
-            self._throttle.check(client_id)
+            try:
+                self._throttle.check(client_id)
+            except TooManyRequestsError:
+                self._record("login.locked_out", None, {"username": (username or "")[:64]})
+                raise
             raise AuthenticationError("Incorrect username or password.")
 
         self._throttle.record_success(client_id)
         self._account_throttle.record_success(account_id)
         logger.info("Successful login for username=%r (role=%s) from client %s", username, user["role"], client_id)
+        self._record("login.success", user, {"role": user["role"]})
         return self._tokens.issue(user["id"], user["username"], user["password_hash"])
+
+    def _record(self, action: str, user: dict | None, detail: dict) -> None:
+        """Audit a sign-in event. ``user`` is the matched account when there is one (never for an unknown name)."""
+        if self._audit is not None:
+            self._audit.record_event(
+                action,
+                actor_id=user["id"] if user else None,
+                actor_name=user["username"] if user else None,
+                target_type="user" if user else None,
+                target_id=user["id"] if user else None,
+                detail=detail,
+            )
 
     def authenticate(self, authorization: str | None) -> CurrentUser:
         """The account behind an ``Authorization`` header, with its grants read fresh from the

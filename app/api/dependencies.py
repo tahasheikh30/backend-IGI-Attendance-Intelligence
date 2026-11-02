@@ -14,6 +14,7 @@ from app.domain.access import CurrentUser
 from app.exceptions import PermissionDeniedError
 from app.reports.service import ReportService
 from app.services.analytics import AnalyticsService
+from app.services.audit import AuditService
 from app.services.auth import AuthService
 from app.services.directory import DirectoryService
 from app.services.periods import PeriodService
@@ -34,6 +35,10 @@ def get_auth_service(c: ContainerDep) -> AuthService:
 
 def get_user_service(c: ContainerDep) -> UserService:
     return c.users
+
+
+def get_audit_service(c: ContainerDep) -> AuditService:
+    return c.audit
 
 
 def get_directory_service(c: ContainerDep) -> DirectoryService:
@@ -72,6 +77,7 @@ def require_admin(user: Annotated[CurrentUser, Depends(get_current_user)]) -> Cu
 AnyUser = Annotated[CurrentUser, Depends(get_current_user)]
 Admin = Annotated[CurrentUser, Depends(require_admin)]
 Auth = Annotated[AuthService, Depends(get_auth_service)]
+Audit = Annotated[AuditService, Depends(get_audit_service)]
 Users = Annotated[UserService, Depends(get_user_service)]
 Directory = Annotated[DirectoryService, Depends(get_directory_service)]
 Analytics = Annotated[AnalyticsService, Depends(get_analytics_service)]

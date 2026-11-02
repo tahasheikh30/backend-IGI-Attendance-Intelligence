@@ -2,6 +2,7 @@ from collections.abc import Callable
 
 from app.core.database import Database
 from app.repositories.attendance import AttendanceRepository
+from app.repositories.audit import AuditRepository
 from app.repositories.employees import EmployeeRepository
 from app.repositories.uploads import UploadBatchRepository
 from app.repositories.users import UserRepository
@@ -32,6 +33,7 @@ class UnitOfWork:
         self.attendance = AttendanceRepository(conn)
         self.users = UserRepository(conn)
         self.uploads = UploadBatchRepository(conn)
+        self.audit = AuditRepository(conn)
         return self
 
     def __exit__(self, exc_type, exc, traceback) -> bool | None:

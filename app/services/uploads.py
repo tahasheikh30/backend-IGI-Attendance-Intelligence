@@ -4,6 +4,8 @@ import zipfile
 
 from app.exceptions import BadRequestError, NotFoundError
 from app.repositories.unit_of_work import UnitOfWorkFactory
+from app.domain.access import CurrentUser
+from app.services.audit import AuditService
 from app.services.data_version import DataVersion
 from app.services.ingest import IngestService
 
@@ -19,8 +21,14 @@ class UploadService:
     """Accepting spreadsheet uploads and managing their history."""
 
     def __init__(
-        self, uow_factory: UnitOfWorkFactory, ingest: IngestService, max_bytes: int, data_version: DataVersion | None = None
+        self,
+        uow_factory: UnitOfWorkFactory,
+        ingest: IngestService,
+        max_bytes: int,
+        audit: AuditService,
+        data_version: DataVersion | None = None,
     ) -> None:
+        self._audit = audit
         self._data_version = data_version
         self._uow_factory = uow_factory
         self._ingest = ingest
@@ -49,7 +57,7 @@ class UploadService:
         if len(entries) > MAX_ARCHIVE_ENTRIES or sum(e.file_size for e in entries) > MAX_UNPACKED_BYTES:
             raise BadRequestError("That spreadsheet is too large once unpacked.")
 
-    def import_export(self, contents: bytes, filename: str) -> dict:
+    def import_export(self, actor: CurrentUser, contents: bytes, filename: str) -> dict:
         """Save the bytes to a temp file (openpyxl reads from disk), import it, always clean up."""
         self.validate_size(len(contents))
         with tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx") as tmp:
@@ -57,7 +65,22 @@ class UploadService:
             path = tmp.name
         try:
             self.validate_archive(path)
-            result = self._ingest.ingest_file(path, filename)
+            result = self._ingest.ingest_file(
+                path,
+                filename,
+                on_saved=lambda uow, saved: self._audit.record(
+                    uow,
+                    actor,
+                    "upload.import",
+                    "upload",
+                    saved["batch_id"],
+                    {
+                        "filename": filename,
+                        "rows": saved["rows_ingested"],
+                        "employees": saved["employees_seen"],
+                    },
+                ),
+            )
         finally:
             os.unlink(path)
         self._data_changed()
@@ -72,7 +95,7 @@ class UploadService:
         with self._uow_factory() as uow:
             return [dict(r) for r in uow.uploads.list_all()]
 
-    def delete(self, batch_id: int) -> dict:
+    def delete(self, actor: CurrentUser, batch_id: int) -> dict:
         """
         Delete an upload's history entry and the attendance rows still attributed to it. Ingestion
         upserts by (employee, date), so a row's batch id is whichever upload touched it LAST: if a
@@ -83,5 +106,8 @@ class UploadService:
             attendance_deleted = uow.attendance.delete_by_batch(batch_id)
             if uow.uploads.delete(batch_id) == 0:
                 raise NotFoundError("Upload record not found")
+            self._audit.record(
+                uow, actor, "upload.delete", "upload", batch_id, {"attendance_rows_deleted": attendance_deleted}
+            )
         self._data_changed()
         return {"deleted": batch_id, "attendance_rows_deleted": attendance_deleted}

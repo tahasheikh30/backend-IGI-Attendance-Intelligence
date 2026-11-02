@@ -15,7 +15,7 @@ late/early/overtime minutes are computed once here so every later query is a che
 
 import datetime
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -25,7 +25,7 @@ from openpyxl.utils.exceptions import InvalidFileException
 from app.core.clock import Clock
 from app.domain.attendance import AttendanceClassifier
 from app.exceptions import InvalidExportError
-from app.repositories.unit_of_work import UnitOfWorkFactory
+from app.repositories.unit_of_work import UnitOfWork, UnitOfWorkFactory
 
 # Different exports of the source system ship slightly different column sets and orders, so
 # fields are found by header name (case-insensitive, first matching alias wins), never by position.
@@ -201,8 +201,13 @@ class IngestService:
         self._parser = parser
         self._clock = clock
 
-    def ingest_file(self, path: str, filename: str) -> dict:
-        """Parse the spreadsheet at ``path`` and save it. Nothing is written if the file is invalid."""
+    def ingest_file(
+        self, path: str, filename: str, on_saved: Callable[[UnitOfWork, dict], None] | None = None
+    ) -> dict:
+        """Parse the spreadsheet at ``path`` and save it. Nothing is written if the file is invalid.
+
+        ``on_saved`` runs inside the same transaction, after the rows are written and before the commit, so
+        something recorded there (the audit entry) is saved with the data or not at all."""
         parsed = self._parser.parse(path)
         records = list(parsed.records.values())
 
@@ -217,12 +222,15 @@ class IngestService:
             )
             uow.employees.upsert_many(list(parsed.employees.values()))
             uow.attendance.upsert_many(records, batch_id)
+            result = {
+                "batch_id": batch_id,
+                "filename": filename,
+                "rows_ingested": len(records),
+                "employees_seen": len(parsed.employees),
+                "period_start": parsed.period_start,
+                "period_end": parsed.period_end,
+            }
+            if on_saved is not None:
+                on_saved(uow, result)
 
-        return {
-            "batch_id": batch_id,
-            "filename": filename,
-            "rows_ingested": len(records),
-            "employees_seen": len(parsed.employees),
-            "period_start": parsed.period_start,
-            "period_end": parsed.period_end,
-        }
+        return result

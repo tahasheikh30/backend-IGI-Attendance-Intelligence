@@ -111,7 +111,7 @@ class TestListUsers:
             from app.services.users import UserService
             service = UserService(lambda: type("U", (), {"__enter__": lambda s: type("X", (), {"users": R(conn)})(),
                                                           "__exit__": lambda s, *a: None})(),
-                                  container.hasher, container.clock)
+                                  container.hasher, container.clock, container.audit)
             out = service.list_users()
         assert len(out) == 25 and len(executed) <= 3
 
@@ -136,7 +136,7 @@ class TestUploadService:
 
     def test_a_file_too_big_is_refused_before_any_work_is_done(self, container, storage):
         with pytest.raises(BadRequestError):
-            container.uploads.import_export(b"x" * (container.uploads.max_bytes + 1), "big.xlsx")
+            container.uploads.import_export(None, b"x" * (container.uploads.max_bytes + 1), "big.xlsx")
         with storage.connection() as conn:
             assert conn.query_one("SELECT COUNT(*) AS n FROM upload_batches")["n"] == 0
 

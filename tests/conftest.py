@@ -68,7 +68,7 @@ def bearer(uid, username="someone", **kw) -> dict:
 # ---------------------------------------------------------------------------------------------------------------
 _schema_ready = False
 
-ALL_TABLES = ("user_department_access, user_company_access, users, attendance, upload_batches, employees")
+ALL_TABLES = "user_department_access, user_company_access, users, attendance, upload_batches, employees, audit_log"
 
 
 # Frontends the suite pretends to be; anything else is a cross-origin request the app must refuse.
@@ -78,6 +78,7 @@ TEST_ORIGINS = ("http://localhost:5173", "http://x.example")
 def make_settings(**overrides):
     from app.config import Settings
     overrides.setdefault("cors_origins", TEST_ORIGINS)
+    overrides.setdefault("audit_anchor_interval_minutes", 0)  # no background thread; tests call run_once()
     return Settings(database_url=_TEST_DB, jwt_secret=JWT_SECRET, token_expire_hours=12.0, **overrides)
 
 

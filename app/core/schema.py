@@ -116,4 +116,35 @@ CREATE TABLE IF NOT EXISTS user_department_access (
     PRIMARY KEY (user_id, company, dept)
 );
 CREATE INDEX IF NOT EXISTS idx_user_dept_access_user ON user_department_access(user_id);
+
+-- Who did what: sign-ins, account changes and uploads. Append only and tamper evident: every entry stores
+-- the hash of the previous one (prev_hash) and its own (row_hash), so changing, removing or inserting a past
+-- entry breaks the chain from that point on (GET /api/audit/verify reports it). Entries hold ids and outcomes,
+-- never a password, a password hash or an employee's attendance. actor_id has no foreign key on purpose:
+-- the record must outlive the account it describes.
+CREATE TABLE IF NOT EXISTS audit_log (
+    id BIGSERIAL PRIMARY KEY,
+    at TEXT NOT NULL,
+    actor_id INTEGER,
+    actor_name TEXT,
+    action TEXT NOT NULL,
+    target_type TEXT,
+    target_id TEXT,
+    detail TEXT,
+    request_id TEXT,
+    ip TEXT,
+    prev_hash TEXT NOT NULL,
+    row_hash TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action, id DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_log(actor_id, id DESC);
+
+CREATE OR REPLACE FUNCTION audit_log_append_only() RETURNS trigger LANGUAGE plpgsql AS $fn$
+BEGIN
+    RAISE EXCEPTION 'audit_log is append only';
+END;
+$fn$;
+DROP TRIGGER IF EXISTS audit_log_no_change ON audit_log;
+CREATE TRIGGER audit_log_no_change BEFORE UPDATE OR DELETE ON audit_log
+    FOR EACH ROW EXECUTE FUNCTION audit_log_append_only();
 """

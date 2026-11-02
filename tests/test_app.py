@@ -38,7 +38,7 @@ def dependency_calls(dependant):
 
 def load_app_copy(monkeypatch, cors):
     """A second application built with CORS_ORIGINS set as given (read from the environment, as in production)."""
-    env = {"DATABASE_URL": _TEST_DB, "JWT_SECRET": JWT_SECRET}
+    env = {"DATABASE_URL": _TEST_DB, "JWT_SECRET": JWT_SECRET, "AUDIT_ANCHOR_INTERVAL_MINUTES": "0"}
     if cors is not None:
         env["CORS_ORIGINS"] = cors
     settings = Settings.from_env(env)
@@ -65,7 +65,7 @@ class TestWhichRoutesArePublic:
         ("POST", "/api/upload"), ("GET", "/api/uploads"), ("DELETE", "/api/uploads/{batch_id}"),
         ("GET", "/api/departments/all"), ("GET", "/api/users"), ("POST", "/api/users"),
         ("PATCH", "/api/users/{user_id}"), ("POST", "/api/users/{user_id}/reset-password"),
-        ("DELETE", "/api/users/{user_id}"),
+        ("DELETE", "/api/users/{user_id}"), ("GET", "/api/audit"), ("GET", "/api/audit/verify"),
     }
 
     def test_every_api_route_requires_a_session_except_login_and_health(self):
@@ -99,6 +99,7 @@ class TestWhichRoutesArePublic:
             ("GET", "/api/employees/{emp_no}"), ("GET", "/api/employees/{emp_no}/report"), ("GET", "/api/analytics"),
             ("GET", "/api/users"), ("POST", "/api/users"), ("PATCH", "/api/users/{user_id}"),
             ("POST", "/api/users/{user_id}/reset-password"), ("DELETE", "/api/users/{user_id}"),
+            ("GET", "/api/audit"), ("GET", "/api/audit/verify"),
         }
 
     def test_literal_paths_are_registered_before_the_path_parameter_that_would_shadow_them(self):

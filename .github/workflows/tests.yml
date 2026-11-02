@@ -4,6 +4,13 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # A new advisory can appear for a dependency we have not touched, so scan weekly too (Mondays 06:00 UTC).
+    - cron: "0 6 * * 1"
+
+# Read-only by default: no job here needs to write to the repository.
+permissions:
+  contents: read
 
 jobs:
   backend:
@@ -31,3 +38,58 @@ jobs:
           cache-dependency-path: requirements-dev.txt
       - run: pip install -r requirements-dev.txt
       - run: pytest --cov=app --cov=main --cov-report=term-missing
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt pip-audit==2.10.1 bandit==1.9.4
+      # Known vulnerabilities in the exact versions we deploy (requirements.txt is fully pinned).
+      - run: pip-audit -r requirements.txt --strict
+      # Static analysis of our own code. Any finding fails the build; a reviewed false positive is marked
+      # `# nosec <id> -- <reason>` on the line, so every exception is visible in the diff.
+      - run: bandit -r app main.py
+
+  docker:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: attendance
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the production image
+        run: docker build -t igi-attendance-api .
+      - name: The container does not run as root
+        run: |
+          uid=$(docker run --rm --entrypoint id igi-attendance-api -u)
+          test "$uid" != "0"
+      - name: The image starts (read-only, no capabilities) and answers its health check
+        run: |
+          # The app refuses to start without a reachable database, so give it the job's Postgres.
+          docker run -d --name api --network host --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges -v attendance-audit:/audit \
+            -e JWT_SECRET=$(openssl rand -hex 32) \
+            -e DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/attendance igi-attendance-api
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8000/api/health && break; sleep 1; done
+          curl -fsS http://127.0.0.1:8000/api/health || { docker logs api; exit 1; }
+      - name: The container's own health check passes and the process is not root
+        run: |
+          for i in $(seq 1 20); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' api)" = healthy ] && break; sleep 3
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' api)" = healthy || { docker logs api; exit 1; }
+          test "$(docker exec api id -u)" != "0"

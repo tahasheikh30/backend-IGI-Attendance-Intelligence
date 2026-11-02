@@ -18,7 +18,7 @@ class EmployeeRepository:
         like = f"%{text}%"
         clause, params = scope.clause(alias="")
         return self._conn.query(
-            f"SELECT emp_no, name, dept, company FROM employees "
+            f"SELECT emp_no, name, dept, company FROM employees "  # nosec B608 -- scope.clause() builds fixed fragments with %s placeholders; limit is int()-coerced
             f"WHERE (name ILIKE %s OR emp_no ILIKE %s) {clause} ORDER BY name LIMIT {int(limit)}",
             [like, like, *params],
         )
@@ -34,7 +34,7 @@ class EmployeeRepository:
             return []
         placeholders = ",".join(["%s"] * len(companies))
         return self._conn.query(
-            f"SELECT company, COUNT(*) AS employees FROM employees "
+            f"SELECT company, COUNT(*) AS employees FROM employees "  # nosec B608 -- only %s placeholders are interpolated; values are bound parameters
             f"WHERE company IN ({placeholders}) GROUP BY company ORDER BY company",
             list(companies),
         )
@@ -63,7 +63,7 @@ class EmployeeRepository:
             return []
         placeholders = ",".join(["%s"] * len(companies))
         return self._conn.query(
-            f"SELECT company, dept, COUNT(*) AS employees FROM employees "
+            f"SELECT company, dept, COUNT(*) AS employees FROM employees "  # nosec B608 -- only %s placeholders are interpolated; values are bound parameters
             f"WHERE company IN ({placeholders}) GROUP BY company, dept ORDER BY company, dept",
             list(companies),
         )
