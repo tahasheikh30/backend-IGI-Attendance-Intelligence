@@ -65,7 +65,7 @@ class TestWhichRoutesArePublic:
         ("POST", "/api/upload"), ("GET", "/api/uploads"), ("DELETE", "/api/uploads/{batch_id}"),
         ("GET", "/api/departments/all"), ("GET", "/api/users"), ("POST", "/api/users"),
         ("PATCH", "/api/users/{user_id}"), ("POST", "/api/users/{user_id}/reset-password"),
-        ("DELETE", "/api/users/{user_id}"),
+        ("DELETE", "/api/users/{user_id}"), ("GET", "/api/audit"), ("GET", "/api/audit/verify"),
     }
 
     def test_every_api_route_requires_a_session_except_login_and_health(self):
@@ -99,6 +99,7 @@ class TestWhichRoutesArePublic:
             ("GET", "/api/employees/{emp_no}"), ("GET", "/api/employees/{emp_no}/report"), ("GET", "/api/analytics"),
             ("GET", "/api/users"), ("POST", "/api/users"), ("PATCH", "/api/users/{user_id}"),
             ("POST", "/api/users/{user_id}/reset-password"), ("DELETE", "/api/users/{user_id}"),
+            ("GET", "/api/audit"), ("GET", "/api/audit/verify"),
         }
 
     def test_literal_paths_are_registered_before_the_path_parameter_that_would_shadow_them(self):

@@ -11,7 +11,7 @@ router = APIRouter(prefix="/api", tags=["auth"])
 def login(body: LoginRequest, request: Request, auth: Auth, container: ContainerDep) -> dict:
     ip = client_ip(request, container.settings.trusted_proxies)
     token = auth.login(ip, body.username, body.password)
-    return {"access_token": token, "token_type": "bearer"}
+    return {"access_token": token, "token_type": "bearer"}  # nosec B105 -- the OAuth token type, not a password
 
 
 @router.get("/me")

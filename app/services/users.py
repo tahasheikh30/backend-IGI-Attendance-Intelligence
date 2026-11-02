@@ -8,6 +8,7 @@ from app.domain.access import CurrentUser, DepartmentGrant
 from app.domain.roles import Role
 from app.exceptions import BadRequestError, ConflictError, NotFoundError
 from app.repositories.unit_of_work import UnitOfWork, UnitOfWorkFactory
+from app.services.audit import AuditService
 from app.services.auth import PasswordHasher
 
 logger = logging.getLogger("attendance-api")
@@ -24,7 +25,8 @@ def _parse_role(value: str) -> Role:
 
 
 class UserService:
-    def __init__(self, uow_factory: UnitOfWorkFactory, hasher: PasswordHasher, clock: Clock) -> None:
+    def __init__(self, uow_factory: UnitOfWorkFactory, hasher: PasswordHasher, clock: Clock, audit: AuditService) -> None:
+        self._audit = audit
         self._uow_factory = uow_factory
         self._hasher = hasher
         self._clock = clock
@@ -76,6 +78,10 @@ class UserService:
         elif companies is not None:
             uow.users.replace_company_grants(user_id, companies)
 
+    @staticmethod
+    def _grant_keys(departments, companies) -> list[str]:
+        return [k for k, v in (("departments", departments), ("companies", companies)) if v is not None]
+
     # -- use cases --------------------------------------------------------------------------
 
     def list_users(self) -> list[dict]:
@@ -119,6 +125,9 @@ class UserService:
             elif role is Role.HOD:
                 uow.users.replace_company_grants(user_id, companies)
             result = self._present_one(uow, uow.users.get(user_id))
+            self._audit.record(
+                uow, actor, "user.create", "user", user_id, {"username": username, "role": role.value}
+            )
 
         logger.info("Admin %s created user %r (role=%s)", actor.username, username, role.value)
         return result
@@ -160,6 +169,7 @@ class UserService:
 
             self._apply_grants(uow, user_id, new_role or Role(row["role"]), departments, companies)
             result = self._present_one(uow, uow.users.get(user_id))
+            self._audit.record(uow, actor, "user.update", "user", user_id, {"changed": sorted(changes) + self._grant_keys(departments, companies)})
 
         logger.info("Admin %s updated user id=%s", actor.username, user_id)
         return result
@@ -169,13 +179,15 @@ class UserService:
         with self._uow_factory() as uow:
             if uow.users.set_password_hash(user_id, self._hasher.hash(password)) == 0:
                 raise NotFoundError("User not found")
+            self._audit.record(uow, actor, "user.reset_password", "user", user_id)
         logger.info("Admin %s reset password for user id=%s", actor.username, user_id)
 
     def delete(self, actor: CurrentUser, user_id: int) -> None:
         if user_id == actor.id:
             raise BadRequestError("You can't delete your own account")
         with self._uow_factory() as uow:
-            deleted = uow.users.delete(user_id)
-        if deleted == 0:
-            raise NotFoundError("User not found")
+            target = uow.users.get(user_id)
+            if uow.users.delete(user_id) == 0:
+                raise NotFoundError("User not found")
+            self._audit.record(uow, actor, "user.delete", "user", user_id, {"username": target["username"] if target else None})
         logger.info("Admin %s deleted user id=%s", actor.username, user_id)

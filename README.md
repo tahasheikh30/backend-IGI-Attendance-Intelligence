@@ -40,6 +40,54 @@ Settings come from environment variables (see `app/config.py`): `DATABASE_URL`, 
 `TOKEN_EXPIRE_HOURS`, `CORS_ORIGINS` (comma separated frontend URLs; unset blocks all cross-origin access), `TRUSTED_PROXIES` (reverse proxies in front of the app, default 1), `ENABLE_DOCS` (set true to publish /docs, off by default), `DB_POOL_MIN`, `DB_POOL_MAX`, `DB_ACQUIRE_TIMEOUT`, `RATE_LIMIT_PER_SESSION` (default 300 requests a minute per signed-in session) and
 `RATE_LIMIT_PER_IP` (default 2000 a minute per address).
 
+## Deploying on a company server
+
+The target is a company server. Render (`render.yaml`, `Procfile`) is only a temporary place to try the app while it is
+being developed.
+
+**Docker.** The `Dockerfile` builds a small image that runs as an unprivileged user (uid 10001), with no compilers or
+test tools, and a health check on `/api/health`.
+
+```
+docker build -t igi-attendance-api .
+docker run -d --name attendance --restart unless-stopped -p 127.0.0.1:8000:8000 \
+  -e DATABASE_URL=postgresql://... -e JWT_SECRET=$(openssl rand -hex 32) \
+  -e CORS_ORIGINS=https://attendance.company.example -e TRUSTED_PROXIES=1 \
+  --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges igi-attendance-api
+```
+
+- **TLS and the reverse proxy.** The container speaks plain HTTP on port 8000, bound to the host's loopback above. Put
+  nginx, Caddy or IIS in front of it to terminate HTTPS, and have it set `X-Forwarded-For`. `TRUSTED_PROXIES` is the
+  number of proxies between the browser and the app (1 for a single proxy). Set it correctly: a wrong value lets a
+  client pick its own address and sidestep the login lockout and rate limits.
+- **Keep `JWT_SECRET` stable.** Changing it signs everyone out. Store it in the server's secret store, not in the image.
+- **Workers.** One worker by default. The login lockout and result cache are per process, so with `WEB_CONCURRENCY=N`
+  each worker keeps its own. Measure before raising it (see Capacity).
+- **Database.** PostgreSQL, reachable only from the app server. Back it up; the audit log lives in it.
+
+## Audit log
+
+Sign-ins (success, failure, lockout), account changes (create, update, password reset, delete) and uploads (import,
+delete) are recorded in the `audit_log` table, with who, when, from which address and under which request id. It never
+stores a password, a password hash or attendance data. An admin entry is saved in the same transaction as the change, so
+neither exists without the other.
+
+- `GET /api/audit` lists entries (newest first; `limit`, `offset`, `action`, `actor_id`). Admin only.
+- `GET /api/audit/verify` re-computes the hash chain and returns `ok`, `checked`, `firstBadId` and `head`.
+- The database refuses `UPDATE` and `DELETE` on the table. Each entry also holds the hash of the one before it, so an
+  edit made by bypassing that rule (a database owner, a restored backup) shows up in `verify`.
+- **Record the `head` hash somewhere else** (a ticket, an email, a file in another system) on a schedule. Anyone with
+  full control of the database could rewrite the whole table and every hash; a head you saved earlier exposes that.
+- Retention: the table only grows. Decide how long to keep it, and archive rather than delete (deleting breaks the chain
+  by design).
+
+## Security checks in CI
+
+Every push and pull request, and weekly, the `security` job runs `pip-audit` (known vulnerabilities in the pinned
+dependencies) and `bandit` (static analysis of our code). A finding fails the build. A reviewed false positive is marked
+on its line as `# nosec <id> -- <reason>`. The `docker` job builds the image, checks it does not run as root and
+that it starts and answers its health check.
+
 ## Tests
 
 ```

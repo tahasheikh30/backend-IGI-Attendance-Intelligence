@@ -29,7 +29,7 @@ _EMPLOYEE_AGGREGATE_SQL = f"""
     WHERE a.date >= %s AND a.date <= %s
     {{extra_filter}}
     GROUP BY e.emp_no
-"""
+"""  # nosec B608 -- only module constants are interpolated; no input reaches the SQL text
 
 _LATE_BUCKET_COLUMNS = ",\n        ".join(
     f"COUNT(*) FILTER (WHERE a.code = 'L' AND COALESCE(a.late_min, 0) >= {low} "
@@ -52,7 +52,7 @@ _DAILY_SUMMARY_SQL = f"""
     WHERE a.date >= %s AND a.date <= %s
     {{extra_filter}}
     GROUP BY a.date, a.day_name
-"""
+"""  # nosec B608 -- only module constants are interpolated; no input reaches the SQL text
 
 # Time spent in the office per week, from clock-in/clock-out on days actually worked. A clock-out
 # earlier than the clock-in means the shift crossed midnight, so 24h is added rather than going negative.
@@ -82,7 +82,7 @@ _WEEKLY_HOURS_ISO_SQL = f"""
     WHERE a.emp_no = %s AND a.date >= %s AND a.date <= %s {_WORKED_DAY}
     GROUP BY wk
     ORDER BY wk
-"""
+"""  # nosec B608 -- only module constants are interpolated; no input reaches the SQL text
 
 # Fixed 7-day chunks counted from the pay period's own start (the 19th): 19-25, 26-1, ...
 _WEEKLY_HOURS_PERIOD_SQL = f"""
@@ -96,7 +96,7 @@ _WEEKLY_HOURS_PERIOD_SQL = f"""
     WHERE a.emp_no = %s AND a.date >= %s AND a.date <= %s {_WORKED_DAY}
     GROUP BY wk
     ORDER BY wk
-"""
+"""  # nosec B608 -- only module constants are interpolated; no input reaches the SQL text
 
 _UPSERT_SQL = (
     "INSERT INTO attendance (emp_no, date, day_name, shift, shift_start, shift_end, "

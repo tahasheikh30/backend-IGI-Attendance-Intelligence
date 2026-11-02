@@ -6,18 +6,19 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.errors import register_exception_handlers
-from app.api.routers import analytics, auth, departments, employees, health, overview, periods, uploads, users
+from app.api.routers import analytics, audit, auth, departments, employees, health, overview, periods, uploads, users
 from app.config import Settings
 from app.container import Container
 from app.middleware.error_handling import CatchAllErrorMiddleware
 from app.middleware.rate_limit import RateLimitMiddleware
+from app.middleware.request_context import RequestContextMiddleware
 from app.middleware.security_headers import SecurityHeadersMiddleware
 
 logger = logging.getLogger("attendance-api")
 
 # Registration order is the match order for routes that could shadow each other, so each router
 # keeps its own literal-before-parameter ordering (see departments.py and employees.py).
-ROUTERS = (health, auth, uploads, periods, overview, departments, employees, analytics, users)
+ROUTERS = (health, auth, uploads, periods, overview, departments, employees, analytics, users, audit)
 
 
 def create_app(container: Container | None = None) -> FastAPI:
@@ -52,6 +53,7 @@ def create_app(container: Container | None = None) -> FastAPI:
     # last to touch a response). CORS goes last so it wraps everything, error responses included, and
     # always answers preflight OPTIONS requests and attaches Access-Control-* headers.
     app.add_middleware(CatchAllErrorMiddleware)
+    app.add_middleware(RequestContextMiddleware, trusted_proxies=settings.trusted_proxies)
     app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(
         RateLimitMiddleware,

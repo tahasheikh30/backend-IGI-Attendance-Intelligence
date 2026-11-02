@@ -16,7 +16,7 @@ async def upload(admin: Admin, uploads: Uploads, file: UploadFile = File(...)) -
     uploads.validate_size(len(contents))
     # Parsing and saving a spreadsheet is slow, blocking work: run it on a worker thread so it
     # cannot stall every other request on the event loop.
-    return await run_in_threadpool(uploads.import_export, contents, file.filename)
+    return await run_in_threadpool(uploads.import_export, admin, contents, file.filename)
 
 
 @router.get("/uploads")
@@ -26,4 +26,4 @@ def list_uploads(admin: Admin, uploads: Uploads) -> list[dict]:
 
 @router.delete("/uploads/{batch_id}")
 def delete_upload(batch_id: int, admin: Admin, uploads: Uploads) -> dict:
-    return uploads.delete(batch_id)
+    return uploads.delete(admin, batch_id)

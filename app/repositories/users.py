@@ -39,7 +39,7 @@ class UserRepository:
         if not fields:
             return
         assignments = ", ".join(f"{column} = %s" for column in fields)
-        self._conn.run(f"UPDATE users SET {assignments} WHERE id = %s", [*fields.values(), user_id])
+        self._conn.run(f"UPDATE users SET {assignments} WHERE id = %s", [*fields.values(), user_id])  # nosec B608 -- column names are checked against the _UPDATABLE allow-list above; values are bound parameters
 
     def set_password_hash(self, user_id: int, password_hash: str) -> int:
         """Returns how many accounts it touched (0 when the id does not exist)."""

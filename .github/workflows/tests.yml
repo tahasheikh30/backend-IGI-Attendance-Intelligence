@@ -4,6 +4,13 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # A new advisory can appear for a dependency we have not touched, so scan weekly too (Mondays 06:00 UTC).
+    - cron: "0 6 * * 1"
+
+# Read-only by default: no job here needs to write to the repository.
+permissions:
+  contents: read
 
 jobs:
   backend:
@@ -31,3 +38,37 @@ jobs:
           cache-dependency-path: requirements-dev.txt
       - run: pip install -r requirements-dev.txt
       - run: pytest --cov=app --cov=main --cov-report=term-missing
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt pip-audit==2.10.1 bandit==1.9.4
+      # Known vulnerabilities in the exact versions we deploy (requirements.txt is fully pinned).
+      - run: pip-audit -r requirements.txt --strict
+      # Static analysis of our own code. Any finding fails the build; a reviewed false positive is marked
+      # `# nosec <id> -- <reason>` on the line, so every exception is visible in the diff.
+      - run: bandit -r app main.py
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the production image
+        run: docker build -t igi-attendance-api .
+      - name: The container does not run as root
+        run: |
+          uid=$(docker run --rm --entrypoint id igi-attendance-api -u)
+          test "$uid" != "0"
+      - name: The image starts and answers its health check
+        run: |
+          docker run -d --name api -p 8000:8000 -e JWT_SECRET=$(openssl rand -hex 32) \
+            -e DATABASE_URL=postgresql://unused:unused@127.0.0.1:1/none igi-attendance-api
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8000/api/health && exit 0; sleep 1; done
+          docker logs api
+          exit 1

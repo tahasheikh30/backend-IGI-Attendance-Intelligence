@@ -68,7 +68,7 @@ def bearer(uid, username="someone", **kw) -> dict:
 # ---------------------------------------------------------------------------------------------------------------
 _schema_ready = False
 
-ALL_TABLES = ("user_department_access, user_company_access, users, attendance, upload_batches, employees")
+ALL_TABLES = "user_department_access, user_company_access, users, attendance, upload_batches, employees, audit_log"
 
 
 # Frontends the suite pretends to be; anything else is a cross-origin request the app must refuse.

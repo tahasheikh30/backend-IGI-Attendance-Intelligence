@@ -10,7 +10,7 @@ building the PDF. Plain-string table cells are NOT parsed as markup, so only Par
 
 from collections.abc import Mapping, Sequence
 from typing import Any
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape  # nosec B406 -- only escapes text for ReportLab markup; nothing is parsed
 
 from reportlab.graphics.charts.barcharts import VerticalBarChart
 from reportlab.graphics.charts.linecharts import HorizontalLineChart

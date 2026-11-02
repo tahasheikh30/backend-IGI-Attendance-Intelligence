@@ -18,6 +18,7 @@ from app.middleware.rate_limit import SlidingWindowLimiter
 from app.repositories.unit_of_work import UnitOfWork, UnitOfWorkFactory
 from app.reports.service import ReportService
 from app.services.analytics import AnalyticsService
+from app.services.audit import AuditService
 from app.services.auth import AuthService, LoginThrottle, PasswordHasher, TokenService
 from app.services.data_version import DataVersion
 from app.services.directory import DirectoryService
@@ -63,14 +64,19 @@ class Container:
         calendar = PayPeriodCalendar(self.clock)
 
         # Application services.
-        self.auth = AuthService(self.uow_factory, self.hasher, self.tokens, self.login_throttle, self.account_throttle)
-        self.users = UserService(self.uow_factory, self.hasher, self.clock)
+        self.audit = AuditService(self.uow_factory, self.clock)
+        self.auth = AuthService(
+            self.uow_factory, self.hasher, self.tokens, self.login_throttle, self.account_throttle, self.audit
+        )
+        self.users = UserService(self.uow_factory, self.hasher, self.clock, self.audit)
         self.directory = DirectoryService(self.uow_factory)
         self.analytics = AnalyticsService(self.uow_factory, windows, scorer, self.cache, self.data_version)
         self.periods = PeriodService(calendar)
         self.reports = ReportService(self.clock)
         ingest = IngestService(self.uow_factory, AttendanceExportParser(), self.clock)
-        self.uploads = UploadService(self.uow_factory, ingest, settings.max_upload_bytes, self.data_version)
+        self.uploads = UploadService(
+            self.uow_factory, ingest, settings.max_upload_bytes, self.audit, self.data_version
+        )
 
     def close(self) -> None:
         self.database.close()
