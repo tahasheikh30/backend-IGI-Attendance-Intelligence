@@ -2,7 +2,7 @@ fastapi==0.133.0
 starlette==1.10.0
 uvicorn[standard]==0.54.0
 openpyxl==3.1.5
-python-multipart==0.0.32
+python-multipart==0.0.33
 reportlab==4.2.5
 psycopg2-binary==2.9.12
 bcrypt==5.0.0
