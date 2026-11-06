@@ -1,16 +1,36 @@
 """Request bodies. (Responses are plain dicts shaped by the services, matching what the frontend reads.)"""
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from app.domain.access import DepartmentGrant
 
 
-class LoginRequest(BaseModel):
+def _has_nul(value) -> bool:
+    if isinstance(value, str):
+        return "\x00" in value
+    if isinstance(value, (list, tuple)):
+        return any(_has_nul(v) for v in value)
+    return False
+
+
+class RequestBody(BaseModel):
+    """Base for every request body. PostgreSQL cannot store a NUL character, so refuse it here with a 422
+    instead of letting the database driver fail with a 500."""
+
+    @field_validator("*", mode="after")
+    @classmethod
+    def _no_nul_characters(cls, value):
+        if _has_nul(value):
+            raise ValueError("must not contain a NUL character")
+        return value
+
+
+class LoginRequest(RequestBody):
     username: str
     password: str
 
 
-class DepartmentGrantBody(BaseModel):
+class DepartmentGrantBody(RequestBody):
     company: str
     dept: str
 
@@ -18,7 +38,7 @@ class DepartmentGrantBody(BaseModel):
         return DepartmentGrant(self.company or "", self.dept)
 
 
-class CreateUserRequest(BaseModel):
+class CreateUserRequest(RequestBody):
     username: str
     name: str
     password: str
@@ -27,7 +47,7 @@ class CreateUserRequest(BaseModel):
     companies: list[str] = []  # used when role == "hod"
 
 
-class UpdateUserRequest(BaseModel):
+class UpdateUserRequest(RequestBody):
     name: str | None = None
     role: str | None = None
     active: bool | None = None
@@ -35,5 +55,5 @@ class UpdateUserRequest(BaseModel):
     companies: list[str] | None = None  # same, for an HOD's company grants
 
 
-class ResetPasswordRequest(BaseModel):
+class ResetPasswordRequest(RequestBody):
     password: str

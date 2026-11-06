@@ -10,6 +10,7 @@ from app.api.routers import analytics, audit, auth, departments, employees, heal
 from app.config import Settings
 from app.container import Container
 from app.middleware.error_handling import CatchAllErrorMiddleware
+from app.middleware.nul_guard import NulGuardMiddleware
 from app.middleware.rate_limit import RateLimitMiddleware
 from app.middleware.request_context import RequestContextMiddleware
 from app.middleware.security_headers import SecurityHeadersMiddleware
@@ -53,6 +54,7 @@ def create_app(container: Container | None = None) -> FastAPI:
     # add_middleware() stacks outward-in: the LAST one added is the OUTERMOST (first to see a request,
     # last to touch a response). CORS goes last so it wraps everything, error responses included, and
     # always answers preflight OPTIONS requests and attaches Access-Control-* headers.
+    app.add_middleware(NulGuardMiddleware)  # innermost: the refusal still gets the security headers
     app.add_middleware(CatchAllErrorMiddleware)
     app.add_middleware(RequestContextMiddleware, trusted_proxies=settings.trusted_proxies)
     app.add_middleware(SecurityHeadersMiddleware)

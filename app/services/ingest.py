@@ -134,7 +134,8 @@ class AttendanceExportParser:
             # Not read_only: that mode trusts the sheet's declared dimensions, and an export with
             # a stale dimension tag would silently lose rows.
             workbook = load_workbook(path, data_only=True)
-        except (zipfile.BadZipFile, InvalidFileException, OSError, KeyError):
+        except (zipfile.BadZipFile, InvalidFileException, OSError, KeyError, ValueError, SyntaxError):
+            # ValueError / SyntaxError: invalid XML inside the file, or XML entity declarations that defusedxml refuses
             raise InvalidExportError("That file isn't a valid .xlsx spreadsheet.") from None
 
         try:
