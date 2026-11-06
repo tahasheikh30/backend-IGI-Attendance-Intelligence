@@ -78,6 +78,15 @@ class TestDatabaseRefusesEdits:
             with pytest.raises(psycopg2.Error, match="append only"):
                 conn.run("DELETE FROM audit_log")
 
+    def test_the_log_cannot_be_emptied_with_truncate_either(self, client, people, storage):
+        client.post("/api/users", headers=people["admin"]["headers"],
+                    json={"username": "newbie2", "name": "New Bie", "password": "longenough1", "role": "manager"})
+        with storage.connection() as conn:
+            with pytest.raises(psycopg2.Error, match="append only"):
+                conn.run("TRUNCATE audit_log")
+        with storage.connection() as conn:
+            assert conn.query_one("SELECT COUNT(*) AS n FROM audit_log")["n"] >= 1
+
     def test_tampering_that_bypasses_the_trigger_is_caught_by_verify(self, client, people, storage):
         h = people["admin"]["headers"]
         for name in ("u1", "u2", "u3"):
