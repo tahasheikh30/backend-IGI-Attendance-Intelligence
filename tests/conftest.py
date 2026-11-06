@@ -110,7 +110,10 @@ def storage(container):
         db.init_schema()
         _schema_ready = True
     with db.connection() as conn:
+        # the audit log refuses TRUNCATE in the app's schema; the test reset switches that guard off for a moment
+        conn.run("ALTER TABLE audit_log DISABLE TRIGGER audit_log_no_truncate")
         conn.run(f"TRUNCATE {ALL_TABLES} RESTART IDENTITY CASCADE")
+        conn.run("ALTER TABLE audit_log ENABLE TRIGGER audit_log_no_truncate")
     return db
 
 

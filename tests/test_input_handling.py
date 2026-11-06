@@ -77,3 +77,35 @@ class TestServerHeaderOff:  # ATT-04
     @pytest.mark.parametrize("name", ["Procfile", "railway.json", "render.yaml", "Dockerfile"])
     def test_every_start_command_hides_the_server_header(self, name):
         assert "--no-server-header" in (ROOT / name).read_text()
+
+
+class TestUploadFileName:  # ATT-09
+    def rows(self):
+        from tests.test_api_upload import good_rows
+        return good_rows()
+
+    def test_a_nul_in_the_file_name_is_dropped_not_a_500(self, client, people, storage):
+        from tests.fixtures import xlsx_bytes
+        # built by hand: the test client would percent-encode the NUL, a real client sends the raw byte
+        boundary = b"----nulboundary"
+        body = (b"--" + boundary + b'\r\nContent-Disposition: form-data; name="file"; filename="a\x00b.xlsx"\r\n'
+                b"Content-Type: application/octet-stream\r\n\r\n" + xlsx_bytes(self.rows()) + b"\r\n--" + boundary + b"--\r\n")
+        r = client.post("/api/upload", content=body, headers={**people["admin"]["headers"],
+                        "content-type": "multipart/form-data; boundary=" + boundary.decode()})
+        assert r.status_code == 200
+        with storage.connection() as conn:
+            assert conn.query_one("SELECT filename FROM upload_batches")["filename"] == "ab.xlsx"
+
+    def test_other_control_characters_and_long_names_are_cleaned(self):
+        from app.services.uploads import UploadService
+        assert UploadService.clean_filename("x\r\ny\u0007.xlsx") == "xy.xlsx"
+        assert len(UploadService.clean_filename("a" * 400 + ".xlsx")) == 255
+
+
+class TestPythonVersionsAgree:  # ATT-08
+    def test_runtime_dockerfile_and_ci_use_the_same_python(self):
+        runtime = (ROOT / "runtime.txt").read_text().strip().removeprefix("python-")
+        pinned = (ROOT / ".python-version").read_text().strip()
+        assert runtime.startswith(pinned + ".")
+        assert f"python:{pinned}-slim" in (ROOT / "Dockerfile").read_text()
+        assert f'python-version: "{pinned}"' in (ROOT / ".github/workflows/tests.yml").read_text()

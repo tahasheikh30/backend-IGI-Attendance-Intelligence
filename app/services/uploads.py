@@ -57,8 +57,15 @@ class UploadService:
         if len(entries) > MAX_ARCHIVE_ENTRIES or sum(e.file_size for e in entries) > MAX_UNPACKED_BYTES:
             raise BadRequestError("That spreadsheet is too large once unpacked.")
 
+    @staticmethod
+    def clean_filename(filename: str) -> str:
+        """The name is stored in the upload log and the audit log: drop control characters (PostgreSQL cannot store
+        NUL) and cap the length."""
+        return "".join(ch for ch in filename if ch.isprintable())[:255]
+
     def import_export(self, actor: CurrentUser, contents: bytes, filename: str) -> dict:
         """Save the bytes to a temp file (openpyxl reads from disk), import it, always clean up."""
+        filename = self.clean_filename(filename)
         self.validate_size(len(contents))
         with tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx") as tmp:
             tmp.write(contents)
