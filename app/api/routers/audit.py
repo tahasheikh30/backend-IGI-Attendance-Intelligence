@@ -12,7 +12,7 @@ def list_entries(
     admin: Admin,
     audit: Audit,
     limit: int = Query(50, ge=1, le=200),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=2_147_483_647),
     action: str | None = Query(None, max_length=64),
     actor_id: int | None = Query(None),
 ) -> dict:
