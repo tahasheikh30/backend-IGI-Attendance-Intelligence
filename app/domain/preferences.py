@@ -37,7 +37,7 @@ class NotificationPreferences(_Strict):
 class DisplayPreferences(_Strict):
     default_view: Literal["overview", "analytics"] = "overview"  # where a new session opens
     default_days: Literal[30, 90, 180, 365] = 30  # the period a new session starts on
-    density: Literal["comfortable", "compact"] = "comfortable"
+    theme: Literal["light", "dark"] = "light"  # the colour scheme the app is drawn in
 
 
 class Preferences(_Strict):
@@ -49,6 +49,10 @@ class Preferences(_Strict):
         """What was saved, or the defaults when nothing was or it no longer fits (an old shape must not lock anyone out)."""
         if not isinstance(raw, dict):
             return cls()
+        display = raw.get("display")
+        if isinstance(display, dict) and "density" in display:
+            # an earlier version stored a "density" choice; it no longer exists, so drop it rather than lose the rest
+            raw = {**raw, "display": {k: v for k, v in display.items() if k != "density"}}
         try:
             return cls.model_validate(raw)
         except ValidationError:
