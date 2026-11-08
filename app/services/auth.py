@@ -21,11 +21,21 @@ import jwt
 
 from app.domain.access import CurrentUser, DepartmentGrant
 from app.domain.roles import Role
-from app.exceptions import AuthenticationError, TooManyRequestsError
+from app.exceptions import AuthenticationError, BadRequestError, TooManyRequestsError
 from app.repositories.unit_of_work import UnitOfWorkFactory
 from app.services.audit import AuditService
 
 logger = logging.getLogger("auth")
+
+MIN_PASSWORD_LENGTH = 8
+
+
+def check_new_password(password: str) -> None:
+    """The rules every new password follows, whoever sets it (an admin or the account's owner)."""
+    if len(password) < MIN_PASSWORD_LENGTH:
+        raise BadRequestError(f"Password must be at least {MIN_PASSWORD_LENGTH} characters")
+    if len(password.encode()) > PasswordHasher.MAX_PASSWORD_BYTES:
+        raise BadRequestError(f"Password must be at most {PasswordHasher.MAX_PASSWORD_BYTES} bytes")
 
 
 class PasswordHasher:
@@ -226,6 +236,35 @@ class AuthService:
         logger.info("Successful login for username=%r (role=%s) from client %s", username, user["role"], client_id)
         self._record("login.success", user, {"role": user["role"]})
         return self._tokens.issue(user["id"], user["username"], user["password_hash"])
+
+    def change_password(self, user: CurrentUser, client_id: str, current: str, new: str) -> str:
+        """Let an account's owner set a new password, after proving they know the current one. Returns a fresh
+        token: the old one (and every other session) stops working, because tokens are tied to the password."""
+        account_id = user.username.strip().lower()
+        self._throttle.check(client_id)
+        self._account_throttle.check(account_id)  # guessing the current password is rate limited like logging in
+        check_new_password(new)
+
+        with self._uow_factory() as uow:
+            row = uow.users.get(user.id)
+            if not row or not row["active"]:
+                raise AuthenticationError("This account is no longer active. Contact an admin.")
+            if not self._hasher.verify(current, row["password_hash"]):
+                self._throttle.record_failure(client_id)
+                self._account_throttle.record_failure(account_id)
+                self._record("password.change_failed", row, {})
+                raise BadRequestError("Your current password is not correct.")
+            if self._hasher.verify(new, row["password_hash"]):
+                raise BadRequestError("Choose a password different from your current one.")
+            new_hash = self._hasher.hash(new)
+            uow.users.set_password_hash(user.id, new_hash)
+            if self._audit is not None:
+                self._audit.record(uow, user, "user.change_password", "user", user.id)
+
+        self._throttle.record_success(client_id)
+        self._account_throttle.record_success(account_id)
+        logger.info("User %s changed their own password", user.username)
+        return self._tokens.issue(user.id, user.username, new_hash)
 
     def _record(self, action: str, user: dict | None, detail: dict) -> None:
         """Audit a sign-in event. ``user`` is the matched account when there is one (never for an unknown name)."""
