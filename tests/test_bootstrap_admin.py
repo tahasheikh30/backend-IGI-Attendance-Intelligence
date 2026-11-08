@@ -75,7 +75,7 @@ def test_surrounding_spaces_in_prompted_fields_are_trimmed(storage, monkeypatch)
 
 def test_it_creates_the_tables_when_the_app_has_never_run(storage, monkeypatch):
     with storage.connection() as conn:
-        conn.execute("DROP TABLE IF EXISTS user_department_access, user_company_access, users CASCADE")
+        conn.execute("DROP TABLE IF EXISTS user_preferences, user_department_access, user_company_access, users CASCADE")
     run(monkeypatch, "--username", "boss", "--name", "B", "--password", PASSWORD)
     assert users(storage)[0]["username"] == "boss"
 

@@ -6,7 +6,20 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.errors import register_exception_handlers
-from app.api.routers import analytics, audit, auth, departments, employees, health, overview, periods, uploads, users
+from app.api.routers import (
+    analytics,
+    audit,
+    auth,
+    data_status,
+    departments,
+    employees,
+    health,
+    overview,
+    periods,
+    preferences,
+    uploads,
+    users,
+)
 from app.config import Settings
 from app.container import Container
 from app.middleware.error_handling import CatchAllErrorMiddleware
@@ -19,7 +32,9 @@ logger = logging.getLogger("attendance-api")
 
 # Registration order is the match order for routes that could shadow each other, so each router
 # keeps its own literal-before-parameter ordering (see departments.py and employees.py).
-ROUTERS = (health, auth, uploads, periods, overview, departments, employees, analytics, users, audit)
+ROUTERS = (
+    health, auth, preferences, uploads, data_status, periods, overview, departments, employees, analytics, users, audit,
+)
 
 
 def create_app(container: Container | None = None) -> FastAPI:

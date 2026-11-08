@@ -117,6 +117,15 @@ CREATE TABLE IF NOT EXISTS user_department_access (
 );
 CREATE INDEX IF NOT EXISTS idx_user_dept_access_user ON user_department_access(user_id);
 
+-- Each person's own settings (which notifications they want, which page and period to open on, how dense the
+-- tables are). One document per account, validated by app.domain.preferences before it is written, and removed
+-- with the account. They only change how the app looks and what it announces, never what someone is allowed to see.
+CREATE TABLE IF NOT EXISTS user_preferences (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    prefs JSONB NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 -- Who did what: sign-ins, account changes and uploads. Append only and tamper evident: every entry stores
 -- the hash of the previous one (prev_hash) and its own (row_hash), so changing, removing or inserting a past
 -- entry breaks the chain from that point on (GET /api/audit/verify reports it). Entries hold ids and outcomes,

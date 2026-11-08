@@ -100,6 +100,7 @@ class TestWhichRoutesArePublic:
             ("GET", "/api/users"), ("POST", "/api/users"), ("PATCH", "/api/users/{user_id}"),
             ("POST", "/api/users/{user_id}/reset-password"), ("DELETE", "/api/users/{user_id}"),
             ("GET", "/api/audit"), ("GET", "/api/audit/verify"),
+            ("GET", "/api/me/preferences"), ("PUT", "/api/me/preferences"), ("GET", "/api/data-status"),
         }
 
     def test_literal_paths_are_registered_before_the_path_parameter_that_would_shadow_them(self):

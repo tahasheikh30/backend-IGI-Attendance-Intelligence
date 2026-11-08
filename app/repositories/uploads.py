@@ -28,6 +28,11 @@ class UploadBatchRepository:
         row = self._conn.query_one("SELECT COALESCE(MAX(id), 0) AS newest, COUNT(*) AS total FROM upload_batches")
         return int(row["newest"]), int(row["total"])
 
+    def latest_period_end(self) -> str | None:
+        """The last day any upload covers (ISO date), or None before the first upload."""
+        row = self._conn.query_one("SELECT MAX(period_end) AS latest FROM upload_batches")
+        return row["latest"] if row else None
+
     def list_all(self) -> list[dict]:
         """Newest first."""
         return self._conn.query("SELECT * FROM upload_batches ORDER BY id DESC")

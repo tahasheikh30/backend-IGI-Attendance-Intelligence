@@ -98,6 +98,13 @@ class UploadService:
         if self._data_version is not None:
             self._data_version.bump()
 
+    def status(self) -> dict:
+        """What the app polls to learn the data changed: an opaque version and the last day it covers."""
+        newest, total = self._data_version.current() if self._data_version is not None else (0, 0)
+        with self._uow_factory() as uow:
+            latest = uow.uploads.latest_period_end()
+        return {"version": f"{newest}.{total}", "latestDate": latest}
+
     def history(self) -> list[dict]:
         with self._uow_factory() as uow:
             return [dict(r) for r in uow.uploads.list_all()]

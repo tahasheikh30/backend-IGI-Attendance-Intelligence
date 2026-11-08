@@ -4,6 +4,7 @@ from app.core.database import Database
 from app.repositories.attendance import AttendanceRepository
 from app.repositories.audit import AuditRepository
 from app.repositories.employees import EmployeeRepository
+from app.repositories.preferences import PreferenceRepository
 from app.repositories.uploads import UploadBatchRepository
 from app.repositories.users import UserRepository
 
@@ -32,6 +33,7 @@ class UnitOfWork:
         self.employees = EmployeeRepository(conn)
         self.attendance = AttendanceRepository(conn)
         self.users = UserRepository(conn)
+        self.preferences = PreferenceRepository(conn)
         self.uploads = UploadBatchRepository(conn)
         self.audit = AuditRepository(conn)
         return self
