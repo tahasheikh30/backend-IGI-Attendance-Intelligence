@@ -57,3 +57,8 @@ class UpdateUserRequest(RequestBody):
 
 class ResetPasswordRequest(RequestBody):
     password: str
+
+
+class ChangePasswordRequest(RequestBody):
+    current_password: str
+    new_password: str

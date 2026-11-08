@@ -9,11 +9,10 @@ from app.domain.roles import Role
 from app.exceptions import BadRequestError, ConflictError, NotFoundError
 from app.repositories.unit_of_work import UnitOfWork, UnitOfWorkFactory
 from app.services.audit import AuditService
-from app.services.auth import PasswordHasher
+from app.services.auth import MIN_PASSWORD_LENGTH, PasswordHasher, check_new_password
 
 logger = logging.getLogger("attendance-api")
 
-MIN_PASSWORD_LENGTH = 8
 _ROLE_ERROR = "role must be 'admin', 'hod', or 'manager'"
 _LAST_ADMIN_ERROR = "At least one active administrator must remain"
 
@@ -35,10 +34,7 @@ class UserService:
     # -- validation -------------------------------------------------------------------------
 
     def _check_password(self, password: str) -> None:
-        if len(password) < MIN_PASSWORD_LENGTH:
-            raise BadRequestError(f"Password must be at least {MIN_PASSWORD_LENGTH} characters")
-        if len(password.encode()) > PasswordHasher.MAX_PASSWORD_BYTES:
-            raise BadRequestError(f"Password must be at most {PasswordHasher.MAX_PASSWORD_BYTES} bytes")
+        check_new_password(password)
 
     # -- presentation -----------------------------------------------------------------------
 
