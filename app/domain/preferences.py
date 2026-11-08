@@ -49,10 +49,6 @@ class Preferences(_Strict):
         """What was saved, or the defaults when nothing was or it no longer fits (an old shape must not lock anyone out)."""
         if not isinstance(raw, dict):
             return cls()
-        display = raw.get("display")
-        if isinstance(display, dict) and "density" in display:
-            # an earlier version stored a "density" choice; it no longer exists, so drop it rather than lose the rest
-            raw = {**raw, "display": {k: v for k, v in display.items() if k != "density"}}
         try:
             return cls.model_validate(raw)
         except ValidationError:

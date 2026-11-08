@@ -51,7 +51,7 @@ class TestPreferences:
         lambda d: d["display"].update(default_days=7),
         lambda d: d["display"].update(default_view="nope"),
         lambda d: d["display"].update(theme="sepia"),
-        lambda d: d["display"].update(density="compact"),
+        lambda d: d["display"].update(font_size="large"),
         lambda d: d["notifications"].update(enabled="maybe"),
         lambda d: d["notifications"].update(surprise=True),
         lambda d: d.update(extra={}),
@@ -60,14 +60,6 @@ class TestPreferences:
         doc = defaults()
         mutate(doc)
         assert client.put("/api/me/preferences", json=doc, headers=people["manager"]["headers"]).status_code == 422
-
-    def test_a_document_saved_before_themes_existed_keeps_its_other_settings(self, client, people, storage):
-        old = '{"display": {"default_view": "analytics", "default_days": 90, "density": "compact"}}'
-        with storage.connection() as conn:
-            conn.execute("INSERT INTO user_preferences (user_id, prefs, updated_at) VALUES (%s, %s::jsonb, %s)",
-                         (people["manager"]["id"], old, "2026-10-01T00:00:00"))
-        shown = client.get("/api/me/preferences", headers=people["manager"]["headers"]).json()["preferences"]["display"]
-        assert shown == {"default_view": "analytics", "default_days": 90, "theme": "light"}
 
     def test_needs_a_session(self, client):
         assert client.get("/api/me/preferences").status_code == 401
