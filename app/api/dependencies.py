@@ -18,6 +18,7 @@ from app.services.audit import AuditService
 from app.services.auth import AuthService
 from app.services.directory import DirectoryService
 from app.services.periods import PeriodService
+from app.services.preferences import PreferenceService
 from app.services.uploads import UploadService
 from app.services.users import UserService
 
@@ -39,6 +40,10 @@ def get_user_service(c: ContainerDep) -> UserService:
 
 def get_audit_service(c: ContainerDep) -> AuditService:
     return c.audit
+
+
+def get_preference_service(c: ContainerDep) -> PreferenceService:
+    return c.preferences
 
 
 def get_directory_service(c: ContainerDep) -> DirectoryService:
@@ -79,6 +84,7 @@ Admin = Annotated[CurrentUser, Depends(require_admin)]
 Auth = Annotated[AuthService, Depends(get_auth_service)]
 Audit = Annotated[AuditService, Depends(get_audit_service)]
 Users = Annotated[UserService, Depends(get_user_service)]
+Preferences = Annotated[PreferenceService, Depends(get_preference_service)]
 Directory = Annotated[DirectoryService, Depends(get_directory_service)]
 Analytics = Annotated[AnalyticsService, Depends(get_analytics_service)]
 Periods = Annotated[PeriodService, Depends(get_period_service)]

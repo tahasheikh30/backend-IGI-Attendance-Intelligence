@@ -15,6 +15,7 @@ logger = logging.getLogger("attendance-api")
 
 MIN_PASSWORD_LENGTH = 8
 _ROLE_ERROR = "role must be 'admin', 'hod', or 'manager'"
+_LAST_ADMIN_ERROR = "At least one active administrator must remain"
 
 
 def _parse_role(value: str) -> Role:
@@ -145,6 +146,7 @@ class UserService:
     ) -> dict:
         """Change an account. ``None`` leaves a field alone; an empty grant list revokes everything."""
         with self._uow_factory() as uow:
+            uow.users.lock_role_changes()
             row = uow.users.get(user_id)
             if not row:
                 raise NotFoundError("User not found")
@@ -155,6 +157,13 @@ class UserService:
                 raise BadRequestError("You can't deactivate your own account")
             if new_role is not None and new_role is not Role.ADMIN and is_self and row["role"] == Role.ADMIN:
                 raise BadRequestError("You can't demote your own account -- have another admin do it")
+            stops_being_admin = (
+                row["role"] == Role.ADMIN
+                and row["active"]
+                and ((new_role is not None and new_role is not Role.ADMIN) or active is False)
+            )
+            if stops_being_admin and uow.users.count_other_active_admins(user_id) == 0:
+                raise BadRequestError(_LAST_ADMIN_ERROR)
 
             changes: dict[str, object] = {}
             if name is not None:
@@ -169,7 +178,10 @@ class UserService:
 
             self._apply_grants(uow, user_id, new_role or Role(row["role"]), departments, companies)
             result = self._present_one(uow, uow.users.get(user_id))
-            self._audit.record(uow, actor, "user.update", "user", user_id, {"changed": sorted(changes) + self._grant_keys(departments, companies)})
+            detail: dict[str, object] = {"changed": sorted(changes) + self._grant_keys(departments, companies)}
+            if new_role is not None and new_role.value != row["role"]:
+                detail["role"] = {"from": row["role"], "to": new_role.value}  # who was made (or stopped being) an admin
+            self._audit.record(uow, actor, "user.update", "user", user_id, detail)
 
         logger.info("Admin %s updated user id=%s", actor.username, user_id)
         return result
@@ -186,7 +198,10 @@ class UserService:
         if user_id == actor.id:
             raise BadRequestError("You can't delete your own account")
         with self._uow_factory() as uow:
+            uow.users.lock_role_changes()
             target = uow.users.get(user_id)
+            if target and target["role"] == Role.ADMIN and target["active"] and uow.users.count_other_active_admins(user_id) == 0:
+                raise BadRequestError(_LAST_ADMIN_ERROR)
             if uow.users.delete(user_id) == 0:
                 raise NotFoundError("User not found")
             self._audit.record(uow, actor, "user.delete", "user", user_id, {"username": target["username"] if target else None})

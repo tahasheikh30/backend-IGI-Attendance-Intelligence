@@ -31,6 +31,17 @@ class UserRepository:
         )
         return row["id"]
 
+    def lock_role_changes(self) -> None:
+        """Serialise changes that can remove an administrator for the rest of this transaction, so two admins
+        demoting each other at the same moment cannot both succeed and leave nobody in charge."""
+        self._conn.query_one("SELECT pg_advisory_xact_lock(727275) AS locked")
+
+    def count_other_active_admins(self, user_id: int) -> int:
+        row = self._conn.query_one(
+            "SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND active AND id <> %s", (user_id,)
+        )
+        return int(row["n"])
+
     def update(self, user_id: int, **fields: object) -> None:
         """Set ``name`` / ``role`` / ``active``. Anything else is a programming error."""
         unknown = set(fields) - _UPDATABLE

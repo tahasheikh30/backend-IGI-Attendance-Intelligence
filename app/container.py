@@ -25,6 +25,7 @@ from app.services.data_version import DataVersion
 from app.services.directory import DirectoryService
 from app.services.ingest import AttendanceExportParser, IngestService
 from app.services.periods import PeriodService
+from app.services.preferences import PreferenceService
 from app.services.uploads import UploadService
 from app.services.users import UserService
 
@@ -73,6 +74,7 @@ class Container:
             self.uow_factory, self.hasher, self.tokens, self.login_throttle, self.account_throttle, self.audit
         )
         self.users = UserService(self.uow_factory, self.hasher, self.clock, self.audit)
+        self.preferences = PreferenceService(self.uow_factory, self.clock)
         self.directory = DirectoryService(self.uow_factory)
         self.analytics = AnalyticsService(self.uow_factory, windows, scorer, self.cache, self.data_version)
         self.periods = PeriodService(calendar)
